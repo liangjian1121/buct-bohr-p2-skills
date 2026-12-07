@@ -1,0 +1,8 @@
+.env
+*.env
+credentials.env
+session.jsonl
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
