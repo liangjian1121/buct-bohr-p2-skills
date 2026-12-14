@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
-"""Statistics and interpretation for challenge-c0e1e220 (stdlib; scipy optional)."""
-import argparse, csv, json, math, sqlite3, statistics as st, sys, traceback
+"""Statistics and interpretation for challenge-c0e1e220 (stdlib; scipy optional).
+
+Functional emphasis: missing never as 0; method matches design; effect size + CI;
+retain cleaning rules, code/env, deterministic seed note; SQLite supported.
+"""
+import argparse
+import csv
+import json
+import math
+import platform
+import sqlite3
+import statistics as st
+import sys
+import traceback
 from collections import defaultdict
 from pathlib import Path
 
@@ -8,7 +20,9 @@ try:
     from scipy import stats as sps
 except ImportError:
     sps = None
+
 MISSING = {"", "na", "n/a", "nan", "null", "none", "-", "--", "-999", "-9999", "."}
+SKILL_VER = "stats-result-audit-func"
 
 
 def wjson(p, o):
@@ -33,10 +47,10 @@ def read_table(path):
         cols = [d[0] for d in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
         con.close()
-        return cols, rows
+        return cols, rows, {"source_type": "sqlite", "table": t}
     with path.open(encoding="utf-8-sig", newline="") as f:
         rd = csv.DictReader(f, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
-        return list(rd.fieldnames or []), list(rd)
+        return list(rd.fieldnames or []), list(rd), {"source_type": "delimited"}
 
 
 def find_data(inp, case):
@@ -64,9 +78,17 @@ def describe(xs):
     if n == 0:
         return {"n": 0}
     q = st.quantiles(xs, n=4, method="inclusive") if n > 1 else [xs[0]] * 3
-    d = {"n": n, "mean": st.fmean(xs), "std": st.stdev(xs) if n > 1 else None, "min": min(xs),
-         "q25": q[0], "median": st.median(xs), "q75": q[2], "max": max(xs)}
-    if n > 1:
+    d = {
+        "n": n,
+        "mean": st.fmean(xs),
+        "std": st.stdev(xs) if n > 1 else None,
+        "min": min(xs),
+        "q25": q[0],
+        "median": st.median(xs),
+        "q75": q[2],
+        "max": max(xs),
+    }
+    if n > 1 and d["std"] is not None:
         crit, how = tcrit(n - 1)
         h = crit * d["std"] / math.sqrt(n)
         d["ci95"] = {"low": d["mean"] - h, "high": d["mean"] + h, "df": n - 1, "critical": crit, "method": how}
@@ -109,41 +131,42 @@ def eta2(groups):
     return sum(len(g) * (st.fmean(g) - gm) ** 2 for g in groups) / sst if sst else None
 
 
-def shapiro(groups):
-    if sps is None:
-        return None
-    return {g: float(sps.shapiro(xs).pvalue) for g, xs in groups.items() if 3 <= len(xs) <= 5000}
-
-
 def infer(groups):
-    """Return (inferential dict, effect sizes, notes)."""
     names = sorted(groups)
     arrays = [groups[n] for n in names]
     notes = []
     if len(names) < 2 or min(len(a) for a in arrays) < 2:
         return {"method": "descriptive_only"}, [], ["Fewer than 2 groups with >=2 values; no test."]
-    sw = shapiro(groups)
+    sw = (
+        {g: float(sps.shapiro(xs).pvalue) for g, xs in groups.items() if 3 <= len(xs) <= 5000}
+        if sps is not None
+        else None
+    )
     nonnormal = sw is not None and any(p < 0.05 for p in sw.values())
-    res = {"shapiro_p": sw, "normality": "not_tested_no_scipy" if sw is None else ("rejected" if nonnormal else "not_rejected")}
+    res = {
+        "shapiro_p": sw,
+        "normality": "not_tested_no_scipy" if sw is None else ("rejected" if nonnormal else "not_rejected"),
+        "design_assumption": "independent_groups (paired designs need manual confirmation)",
+    }
     if len(names) == 2:
         a, b = arrays
         res["groups"] = names
+        w = welch(a, b)
         if nonnormal and min(len(a), len(b)) >= 3:
             u = sps.mannwhitneyu(a, b, alternative="two-sided")
             res.update(method="mann_whitney_u", stat=float(u.statistic), p=float(u.pvalue))
         else:
-            res.update(method="welch_t", **welch(a, b))
+            res.update(method="welch_t", **w)
             if sps is not None:
                 res["levene_p"] = float(sps.levene(a, b).pvalue)
-        eff = [{"type": "cohens_d", "a": names[0], "b": names[1], "value": cohend(a, b)}]
-        va, vb = st.variance(a), st.variance(b)
-        se = math.sqrt(va / len(a) + vb / len(b))
-        df = welch(a, b)["df"]
-        crit, how = tcrit(df)
         md = st.fmean(a) - st.fmean(b)
-        res["mean_diff"] = md
-        res["mean_diff_ci95"] = {"low": md - crit * se, "high": md + crit * se, "df": df, "method": how}
-        return res, eff, notes
+        se = math.sqrt(st.variance(a) / len(a) + st.variance(b) / len(b))
+        crit, how = tcrit(w["df"])
+        res.update(
+            mean_diff=md,
+            mean_diff_ci95={"low": md - crit * se, "high": md + crit * se, "df": w["df"], "method": how},
+        )
+        return res, [{"type": "cohens_d", "a": names[0], "b": names[1], "value": cohend(a, b)}], notes
     if sps is not None:
         if nonnormal:
             k = sps.kruskal(*arrays)
@@ -152,23 +175,39 @@ def infer(groups):
             eff = [{"type": "epsilon_squared", "value": (float(k.statistic) - len(arrays) + 1) / (n - len(arrays))}]
         else:
             f = sps.f_oneway(*arrays)
-            res.update(method="one_way_anova", stat=float(f.statistic), p=float(f.pvalue),
-                       levene_p=float(sps.levene(*arrays).pvalue))
+            res.update(
+                method="one_way_anova",
+                stat=float(f.statistic),
+                p=float(f.pvalue),
+                levene_p=float(sps.levene(*arrays).pvalue),
+            )
             eff = [{"type": "eta_squared", "value": eta2(arrays)}]
     else:
         res.update(method="omnibus_unavailable_no_scipy")
         eff = [{"type": "eta_squared", "value": eta2(arrays)}]
-        notes.append("scipy missing: omnibus test not run; pairwise Welch p-values below are UNCORRECTED and not the main conclusion.")
-        res["pairwise_uncorrected"] = [dict(a=names[i], b=names[j], corrected=False,
-                                           **welch(groups[names[i]], groups[names[j]]))
-                                      for i in range(len(names)) for j in range(i + 1, len(names))]
+        notes.append(
+            "scipy missing: omnibus test not run; pairwise Welch p-values below are UNCORRECTED and not the main conclusion."
+        )
+        res["pairwise_uncorrected"] = [
+            dict(a=names[i], b=names[j], corrected=False, **welch(groups[names[i]], groups[names[j]]))
+            for i in range(len(names))
+            for j in range(i + 1, len(names))
+        ]
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
-            eff.append({"type": "cohens_d", "a": names[i], "b": names[j],
-                        "value": cohend(groups[names[i]], groups[names[j]])})
-    res["pairwise_note"] = ("Pairwise Cohen's d are descriptive effect sizes only."
-                            if "pairwise_uncorrected" not in res else
-                            "Pairwise Cohen's d are descriptive; pairwise_uncorrected p-values are not multiple-comparison corrected.")
+            eff.append(
+                {
+                    "type": "cohens_d",
+                    "a": names[i],
+                    "b": names[j],
+                    "value": cohend(groups[names[i]], groups[names[j]]),
+                }
+            )
+    res["pairwise_note"] = (
+        "Pairwise Cohen's d are descriptive effect sizes only."
+        if "pairwise_uncorrected" not in res
+        else "Pairwise Cohen's d are descriptive; pairwise_uncorrected p-values are not multiple-comparison corrected."
+    )
     return res, eff, notes
 
 
@@ -187,13 +226,52 @@ def empty(v):
 
 
 def fill_contract(result, contract):
-    """Keep every contract field; never leave an empty placeholder where a computed value exists."""
     for k in contract:
         if k not in result or (empty(result[k]) and not empty(contract[k])):
             result[k] = contract[k]
     left = [k for k in contract if empty(result.get(k))]
     if left and result.get("status") == "success":
-        result["uncertainty"].append("output_contract fields still empty after run: " + ", ".join(left))
+        result.setdefault("uncertainty", []).append(
+            "output_contract fields still empty after run: " + ", ".join(left)
+        )
+
+
+def chart_recommendation(n_groups, n_total, method):
+    if n_groups <= 1:
+        return {
+            "recommended": "histogram_or_density",
+            "avoid": ["pie"],
+            "reason": "Single series: show distribution, not category angles.",
+        }
+    if n_groups > 12:
+        return {
+            "recommended": "boxplot_or_violin",
+            "avoid": ["clustered_bar_with_many_categories", "pie"],
+            "reason": "Too many categories for readable bars.",
+        }
+    return {
+        "recommended": "mean_bar_with_SEM_or_boxplot",
+        "avoid": ["pie_for_unordered_groups"],
+        "reason": f"Group compare (n_groups={n_groups}, n≈{n_total}); pair with method={method}.",
+    }
+
+
+def env_info():
+    info = {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "skill": SKILL_VER,
+        "scipy": None if sps is None else getattr(sps, "__version__", "available"),
+        "random_seed": None,
+        "deterministic": True,
+    }
+    try:
+        import scipy
+
+        info["scipy"] = scipy.__version__
+    except Exception:
+        pass
+    return info
 
 
 def run(inp, out):
@@ -203,28 +281,53 @@ def run(inp, out):
             case = json.loads((inp / "case.json").read_text(encoding="utf-8"))
     except Exception as e:
         case_err = f"case.json unreadable: {e}"
-    contract = next((case[k] for k in ("output_contract", "expected_outputs", "required_outputs")
-                     if isinstance(case.get(k), dict)), {})
-    result = {"case_id": case.get("case_id") or case.get("id") or "", "status": "running",
-              "skill": "stats-result-audit-v3", "sources": [], "uncertainty": []}
+    contract = next(
+        (
+            case[k]
+            for k in ("output_contract", "expected_outputs", "required_outputs")
+            if isinstance(case.get(k), dict)
+        ),
+        {},
+    )
+    result = {
+        "case_id": case.get("case_id") or case.get("id") or "",
+        "status": "running",
+        "skill": SKILL_VER,
+        "sources": [],
+        "uncertainty": [],
+        "change_records": [],
+        "environment": env_info(),
+    }
     result.update({k: v for k, v in contract.items()})
     wjson(out / "result.json", result)
+
     try:
         if case_err:
             raise ValueError(case_err)
         path = find_data(inp, case)
         if path is None:
             raise FileNotFoundError(f"No CSV/TSV/SQLite table found in {inp}")
-        cols, raw = read_table(path)
+        cols, raw, meta = read_table(path)
         tokens = MISSING | {str(t).strip().lower() for t in case.get("missing_tokens") or []}
         value = case.get("value_col") or case.get("value_column")
         group = case.get("group_col") or case.get("group_column")
         if value not in cols:
             value = max(cols, key=lambda c: sum(num(r.get(c), tokens) is not None for r in raw))
         if group not in cols:
-            group = next((c for c in cols if c != value and 2 <= len({str(r.get(c)).strip() for r in raw}) <= 12
-                          and sum(num(r.get(c), tokens) is not None for r in raw) < len(raw) / 2), None)
+            group = next(
+                (
+                    c
+                    for c in cols
+                    if c != value
+                    and 2 <= len({str(r.get(c)).strip() for r in raw}) <= 12
+                    and sum(num(r.get(c), tokens) is not None for r in raw) < len(raw) / 2
+                ),
+                None,
+            )
         pk = case.get("primary_key") or cols
+        if isinstance(pk, str):
+            pk = [pk]
+
         seen, rows, n_dup, n_missing, n_nonnum = set(), [], 0, 0, 0
         for src_i, r in enumerate(raw, start=2):
             key = tuple(str(r.get(k, "")).strip() for k in pk)
@@ -240,7 +343,7 @@ def run(inp, out):
                 n_nonnum += 1
             row.update(_row=src_i, _value=v, _missing=";".join(miss), _outlier=False)
             rows.append(row)
-        # IQR outliers within each group; flagged and kept in the cleaned table.
+
         by_g = defaultdict(list)
         for r in rows:
             if r["_value"] is not None:
@@ -248,10 +351,15 @@ def run(inp, out):
         fence_log = {}
         for gname, members in by_g.items():
             lo, hi = fences([m["_value"] for m in members])
-            fence_log[gname] = {"low": lo, "high": hi, "rule": "1.5*IQR within group" if lo is not None else "skipped_n<4"}
+            fence_log[gname] = {
+                "low": lo,
+                "high": hi,
+                "rule": "1.5*IQR within group" if lo is not None else "skipped_n<4",
+            }
             for m in members:
                 m["_outlier"] = lo is not None and (m["_value"] < lo or m["_value"] > hi)
         flagged = [{"row": r["_row"], "group": r.get(group), value: r["_value"]} for r in rows if r["_outlier"]]
+
         with (out / "cleaned_table.csv").open("w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=cols + ["_row", "_value", "_missing", "_outlier"], extrasaction="ignore")
             w.writeheader()
@@ -263,46 +371,137 @@ def run(inp, out):
         desc_s = {g: describe(xs) for g, xs in sorted(sensitivity.items())}
         inf_p, eff_p, notes = infer(primary)
         inf_s, eff_s, _ = infer(sensitivity)
-        clean_log = {"rows_in": len(raw), "rows_after_dedup": len(rows), "duplicates_dropped": n_dup,
-                     "missing_cells": n_missing, "non_numeric_in_value_col": n_nonnum,
-                     "missing_policy": "excluded from numeric summaries; never replaced by 0 or imputed",
-                     "outlier_rule": "Tukey 1.5*IQR within group; flagged rows kept in cleaned_table.csv",
-                     "outlier_fences": fence_log, "outliers_flagged": flagged,
-                     "primary_policy": "primary excludes flagged IQR outliers; sensitivity includes them",
-                     "scipy_available": sps is not None, "random_seed": "none (deterministic)"}
-        interp = [f"value_col={value}; group_col={group}; rows_in={len(raw)}; duplicates_dropped={n_dup}; missing_cells={n_missing} (excluded, not set to 0)."]
-        interp.append(f"Primary analysis excluded {len(flagged)} row(s) flagged as within-group 1.5*IQR outliers"
-                      + (": " + ", ".join(f"row {o['row']} {o['group']} {value}={o[value]}" for o in flagged) if flagged else "")
-                      + ". They stay in cleaned_table.csv with _outlier=true; results including them are under sensitivity_including_outliers.")
-        interp.append(f"Primary test: {inf_p.get('method')}"
-                      + (f", stat={inf_p['stat']:.4g}, p={inf_p['p']:.4g}" if inf_p.get("p") is not None else "")
-                      + f"; normality: {inf_p.get('normality', 'n/a')}.")
+
+        clean_log = {
+            "rows_in": len(raw),
+            "rows_after_dedup": len(rows),
+            "duplicates_dropped": n_dup,
+            "missing_cells": n_missing,
+            "non_numeric_in_value_col": n_nonnum,
+            "missing_policy": "excluded from numeric summaries; never replaced by 0 or imputed",
+            "outlier_rule": "Tukey 1.5*IQR within group; flagged rows kept in cleaned_table.csv",
+            "outlier_fences": fence_log,
+            "outliers_flagged": flagged,
+            "primary_policy": "primary excludes flagged IQR outliers; sensitivity includes them",
+            "scipy_available": sps is not None,
+            "random_seed": None,
+            "source_meta": meta,
+        }
+
+        chart = chart_recommendation(
+            len(primary), sum(d.get("n", 0) for d in desc_p.values()), inf_p.get("method")
+        )
+
+        interp = [
+            f"value_col={value}; group_col={group}; rows_in={len(raw)}; duplicates_dropped={n_dup}; "
+            f"missing_cells={n_missing} (excluded, not set to 0).",
+            f"Primary analysis excluded {len(flagged)} row(s) flagged as within-group 1.5*IQR outliers"
+            + (
+                ": " + ", ".join(f"row {o['row']} {o['group']} {value}={o[value]}" for o in flagged)
+                if flagged
+                else ""
+            )
+            + ". They stay in cleaned_table.csv with _outlier=true; results including them are under "
+            "sensitivity_including_outliers.",
+            f"Primary test: {inf_p.get('method')}"
+            + (f", stat={inf_p['stat']:.4g}, p={inf_p['p']:.4g}" if inf_p.get("p") is not None else "")
+            + f"; normality: {inf_p.get('normality', 'n/a')}.",
+        ]
         if len(primary) > 2:
-            interp.append("Main multi-group conclusion is the omnibus test; pairwise Cohen's d describe magnitude only, and no uncorrected pairwise p-value is used as a conclusion.")
-        interp.append("p<0.05 means statistical significance, not practical importance; judge with effect size and CI. A CI is a range for the group mean, not for individual values.")
-        interp.append("CI uses Student/Welch t critical values when scipy is available; otherwise a normal z approximation, recorded in ci method.")
-        result.update(status="success", sources=[str(path)], value_col=value, group_col=group,
-                      descriptive_stats=desc_p, inferential_stats=inf_p, effect_sizes=eff_p,
-                      confidence_intervals={g: d.get("ci95") for g, d in desc_p.items()},
-                      sensitivity_including_outliers={"descriptive_stats": desc_s, "inferential_stats": inf_s, "effect_sizes": eff_s},
-                      cleaning_log=clean_log, interpretation=interp)
+            interp.append(
+                "Main multi-group conclusion is the omnibus test; pairwise Cohen's d describe magnitude only; "
+                "uncorrected pairwise p (if present) are not the primary conclusion."
+            )
+        interp += [
+            "p<0.05 means statistical significance, not practical importance; judge with effect size and CI.",
+            "CI is for the mean (or mean difference), not the range of individual observations.",
+            f"Chart recommendation: {chart['recommended']} (avoid {', '.join(chart['avoid'])}). {chart['reason']}",
+            f"Environment: python={result['environment']['python']}; scipy={result['environment']['scipy']}; deterministic.",
+        ]
+
+        methods_md = "\n".join(
+            [
+                "# Methods (reproducible)",
+                "",
+                "- Missing tokens excluded from numeric work; never imputed or set to 0.",
+                "- Exact primary-key duplicates dropped (keep first).",
+                "- Outliers: Tukey 1.5×IQR within group; flagged, kept in table; excluded from primary stats.",
+                "- Two groups: Shapiro → Welch t if normality not rejected, else Mann–Whitney U (scipy).",
+                "- Multi-group: ANOVA or Kruskal–Wallis as omnibus; pairwise Cohen's d descriptive only.",
+                "- Effect sizes: Cohen's d (two groups / pairs); η² (ANOVA); ε² (Kruskal).",
+                "- CI95: Student/Welch t critical values when scipy present; else normal z fallback.",
+                f"- Design assumption: independent groups. Paired data requires human confirmation.",
+                f"- Random seed: none (deterministic).",
+                f"- Source: {path} ({meta})",
+            ]
+        )
+        (out / "methods.md").write_text(methods_md + "\n", encoding="utf-8")
+
+        repro = {
+            "environment": result["environment"],
+            "cleaning_rules": clean_log,
+            "inferential_method_primary": inf_p.get("method"),
+            "chart_recommendation": chart,
+            "script": "scripts/analyze.py",
+            "inputs_not_modified": True,
+        }
+        wjson(out / "repro_manifest.json", repro)
+
+        result.update(
+            status="success",
+            sources=[str(path)],
+            value_col=value,
+            group_col=group,
+            descriptive_stats=desc_p,
+            inferential_stats=inf_p,
+            effect_sizes=eff_p,
+            confidence_intervals={g: d.get("ci95") for g, d in desc_p.items()},
+            sensitivity_including_outliers={
+                "descriptive_stats": desc_s,
+                "inferential_stats": inf_s,
+                "effect_sizes": eff_s,
+            },
+            cleaning_log=clean_log,
+            interpretation=interp,
+            chart_recommendation=chart,
+            methods_path="methods.md",
+            repro_manifest_path="repro_manifest.json",
+            cleaned_table_path="cleaned_table.csv",
+        )
         result["uncertainty"] += notes
         result["analysis_summary"] = {
-            "value_col": value, "group_col": group,
+            "value_col": value,
+            "group_col": group,
             "primary_method": inf_p.get("method"),
             "primary_excludes_flagged_outliers": True,
             "outliers_excluded_from_primary": len(flagged),
             "n_groups_primary": len(primary),
             "sensitivity": "sensitivity_including_outliers includes flagged outliers",
+            "chart_recommendation": chart["recommended"],
         }
+        # Ensure common contract keys hold real payloads
+        if "interpretation" in contract:
+            result["interpretation"] = "\n".join(interp)
+        if "status" in contract:
+            result["status"] = "success"
         fill_contract(result, contract)
-        for name, obj in (("descriptive_stats", desc_p), ("inferential_stats", inf_p), ("effect_sizes", eff_p),
-                          ("cleaning_log", clean_log), ("sensitivity_including_outliers", result["sensitivity_including_outliers"])):
+
+        for name, obj in (
+            ("descriptive_stats", desc_p),
+            ("inferential_stats", inf_p),
+            ("effect_sizes", eff_p),
+            ("cleaning_log", clean_log),
+            ("sensitivity_including_outliers", result["sensitivity_including_outliers"]),
+            ("chart_recommendation", chart),
+        ):
             wjson(out / f"{name}.json", obj)
         (out / "interpretation.md").write_text("\n".join("- " + s for s in interp) + "\n", encoding="utf-8")
     except Exception as e:
         result.update(status="error", error=f"{type(e).__name__}: {e}")
-        result["uncertainty"].append("Pipeline failed; partial result only. " + traceback.format_exc(limit=2))
+        result.setdefault("uncertainty", []).append(
+            "Pipeline failed; partial result only. " + traceback.format_exc(limit=2)
+        )
+        fill_contract(result, contract)
     wjson(out / "result.json", result)
 
 

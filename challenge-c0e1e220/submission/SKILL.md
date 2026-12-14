@@ -2,11 +2,11 @@
 name: stats-result-audit
 description: >
   对科研表或 SQLite 做可复核的统计分析与结果解读：缺失不当 0、去重、按组标记 IQR 异常，
-  主分析排除已标记异常并另报含异常的敏感性结果；按正态性选检验，给出效应量与 t 分布置信区间。
-  在需要比较组间差异、报告 p 值之外的效应与区间、或核对统计是否可复跑时使用。
+  主分析排除已标记异常并另报含异常的敏感性结果；按正态性选检验，给出效应量与 t 分布置信区间；
+  保留 methods/环境/复现清单与图表建议。在需要比较组间差异、报告 p 值之外的效应与区间、或核对统计是否可复跑时使用。
 ---
 
-# 统计分析与结果解读（v3）
+# 统计分析与结果解读
 
 一条命令完成清洗记录、描述统计、检验、效应量、置信区间和解释。缺失不当 0，异常不静默删除，数字可复算。
 
@@ -32,10 +32,11 @@ python "$SKILL_ROOT/scripts/analyze.py" --input-dir /input --output-dir /app/out
 6. 效应量：两组 Cohen's d；ANOVA 用 η²；Kruskal 用 ε²。
 7. 置信区间：有 scipy 时用 t 临界值（均值 df=n−1，均值差用 Welch df）；没有 scipy 时退回正态近似，并在 `method` 里写明。
 8. 解释区分统计显著与实际意义；置信区间是均值的区间，不是个体取值范围。
+9. 写出 `methods.md`、`repro_manifest.json`（环境、规则、随机种子=无/确定性）和图表类型建议。
 
 ## 输出（/app/output）
 
-`result.json`、`cleaned_table.csv`、`descriptive_stats.json`、`inferential_stats.json`、`effect_sizes.json`、`sensitivity_including_outliers.json`、`cleaning_log.json`、`interpretation.md`。
+`result.json`、`cleaned_table.csv`、`descriptive_stats.json`、`inferential_stats.json`、`effect_sizes.json`、`sensitivity_including_outliers.json`、`cleaning_log.json`、`interpretation.md`、`methods.md`、`repro_manifest.json`、`chart_recommendation.json`。
 
 ## 依赖与边界
 

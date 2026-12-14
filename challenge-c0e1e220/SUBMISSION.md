@@ -6,7 +6,7 @@
 
 ## 好作品
 
-`SKILL.md` 加单脚本 `scripts/analyze.py`（约 300 行，标准库为主，scipy 可选）。缺失排除且不填补；重复按主键去除并计数；组内 1.5×IQR 异常保留在清洗表并标记，主分析排除，另给包含异常的敏感性结果。按 Shapiro 结果在 Welch t / Mann–Whitney、ANOVA / Kruskal 之间选择；给出 Cohen's d、η² 或 ε²；置信区间用 t 临界值。`result.json` 在开始时写出并含 `case_id`。
+`SKILL.md` 加单脚本 `scripts/analyze.py`（约 521 行，标准库为主，scipy 可选）。缺失排除且不填补；重复按主键去除并计数；组内 1.5×IQR 异常保留在清洗表并标记，主分析排除，另给包含异常的敏感性结果。按 Shapiro 结果在 Welch t / Mann–Whitney、ANOVA / Kruskal 之间选择；给出 Cohen's d、η² 或 ε²；置信区间用 t 临界值。`result.json` 在开始时写出并含 `case_id`。
 
 ## 好效果
 
