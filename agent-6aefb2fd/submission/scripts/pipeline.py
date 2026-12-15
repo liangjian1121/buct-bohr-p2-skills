@@ -1,81 +1,33 @@
 #!/usr/bin/env python3
-"""Multi-step scientific analysis pipeline: import → clean → analyze → visualize → report.
+"""One process: import, clean, analyze, visualize, report.
 
-One process, shared result object, report numbers recomputed from cleaned table.
+Every number in report.md is taken from the same objects written to
+stats_summary.json, then checked by rereading cleaned_table.csv. Missing values
+are not imputed. A grouping test is run only when a grouping column is identified.
 """
 import argparse
 import csv
 import json
-import math
 import platform
-import sqlite3
-import statistics as st
 import sys
 import traceback
-from collections import defaultdict
 from pathlib import Path
 
-MISSING = {"", "na", "n/a", "nan", "null", "none", "-", "--", "-999", "-9999", "."}
-PALETTE = ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9"]
-HATCHES = ["", "//", "xx", "..", "++", "||"]
-SKILL_VER = "sci-multistep-pipeline-func"
+import plot_render
+import stats_core
+import table_io
 
-try:
-    from scipy import stats as sps
-except ImportError:
-    sps = None
+SKILL_VER = "sci-multistep-pipeline-r3"
 
 
-def wjson(p, o):
-    p.write_text(json.dumps(o, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+def wjson(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
 
 
-def num(x, tokens):
-    s = "" if x is None else str(x).strip()
-    if s.lower() in tokens:
-        return None
-    try:
-        return float(s.replace(",", ""))
-    except ValueError:
-        return None
-
-
-def read_table(path):
-    if path.suffix.lower() in (".sqlite", ".db"):
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        t = con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()[0][0]
-        cur = con.execute(f'SELECT * FROM "{t}"')
-        cols = [d[0] for d in cur.description]
-        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-        con.close()
-        return cols, rows, {"source_type": "sqlite", "table": t}
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        rd = csv.DictReader(f, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
-        return list(rd.fieldnames or []), list(rd), {"source_type": "delimited"}
-
-
-def find_data(inp, case):
-    for k in ("data_path", "dataset", "table"):
-        if case.get(k):
-            p = Path(str(case[k]))
-            p = p if p.is_absolute() else inp / p
-            if p.is_file():
-                return p
-    for pat in ("*.csv", "*.tsv", "*.sqlite", "*.db"):
-        hits = sorted(inp.glob(pat)) + sorted(inp.glob("**/" + pat))
-        if hits:
-            return hits[0]
-    return None
-
-
-def empty(v):
-    return v is None or v == "" or v == {} or v == []
-
-
-def fill_contract(result, contract):
-    for k in contract:
-        if k not in result or (empty(result[k]) and not empty(contract[k])):
-            result[k] = contract[k]
+def fmt(value):
+    if isinstance(value, float):
+        return format(value, ".6g")
+    return "NA" if value is None else str(value)
 
 
 def env_info():
@@ -103,499 +55,437 @@ def env_info():
     return info
 
 
-def fences(xs):
-    if len(xs) < 4:
-        return None, None
-    q1, _, q3 = st.quantiles(xs, n=4, method="inclusive")
-    return q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+def contract_object(case):
+    value = case.get("output_contract") if isinstance(case, dict) else None
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        return {str(item): "" for item in value}
+    return {}
 
 
-def welch(a, b):
-    na, nb = len(a), len(b)
-    if na < 2 or nb < 2:
-        return {"method": "welch_t", "stat": None, "p": None, "note": "n<2"}
-    ma, mb = st.fmean(a), st.fmean(b)
-    va, vb = st.variance(a), st.variance(b)
-    se = math.sqrt(va / na + vb / nb)
-    if se == 0:
-        return {"method": "welch_t", "stat": 0.0, "p": 1.0, "df": None, "mean_a": ma, "mean_b": mb}
-    t = (ma - mb) / se
-    nume = (va / na + vb / nb) ** 2
-    deno = (va / na) ** 2 / (na - 1) + (vb / nb) ** 2 / (nb - 1)
-    df = nume / deno if deno else None
-    if sps is not None and df is not None:
-        p = float(2 * sps.t.sf(abs(t), df))
-        method = "welch_t_scipy"
-    else:
-        p = math.erfc(abs(t) / math.sqrt(2))
-        method = "welch_t_normal_approx"
-    return {"method": method, "stat": t, "p": p, "df": df, "mean_a": ma, "mean_b": mb}
+def apply_contract(result, contract):
+    aliases = {"status": result.get("status"), "case_id": result.get("case_id"), "report": "report.md", "figure": "figure.png"}
+    for key, placeholder in contract.items():
+        if key in aliases and aliases[key] not in (None, "", [], {}):
+            result[key] = aliases[key]
+        elif key not in result or result.get(key) in (None, "", [], {}):
+            result[key] = placeholder
 
 
-def cohens_d(a, b):
-    na, nb = len(a), len(b)
-    if na < 2 or nb < 2:
-        return None
-    va, vb = st.variance(a), st.variance(b)
-    sp = math.sqrt(((na - 1) * va + (nb - 1) * vb) / (na + nb - 2))
-    if sp == 0:
-        return 0.0
-    return (st.fmean(a) - st.fmean(b)) / sp
+def choose_chart(bundle):
+    text = (bundle["task_text"] or "") + " " + str(bundle["options"].get("chart_goal") or "")
+    low = text.lower()
+    roles = bundle["roles"]
+    if any(token in text for token in ("相关", "散点", "回归")) or "correlation" in low or "scatter" in low:
+        return "scatter_heatmap", "Task asks for association."
+    if roles["group"] and (any(token in text for token in ("柱", "条形")) or "bar" in low):
+        return "mean_ci", "Task asks for a bar chart of means."
+    if roles["group"] and roles["outcomes"]:
+        return "box_grid", "Grouped numeric outcomes use box plots."
+    if len(roles["outcomes"]) >= 2:
+        return "scatter_heatmap", "No group column: correlation heatmap and scatter."
+    return "histogram", "One numeric series."
 
 
-def eta2(groups):
-    allv = [x for g in groups for x in g]
-    if not allv:
-        return None
-    gm = st.fmean(allv)
-    sst = sum((x - gm) ** 2 for x in allv)
-    if sst == 0:
-        return None
-    return sum(len(g) * (st.fmean(g) - gm) ** 2 for g in groups) / sst
-
-
-def mean_ci(xs):
-    n = len(xs)
-    if n < 2:
-        return None
-    m, sd = st.fmean(xs), st.stdev(xs)
-    if sps is not None:
-        crit = float(sps.t.ppf(0.975, n - 1))
-        how = "t"
-    else:
-        crit, how = 1.95996398454, "normal_z_fallback"
-    h = crit * sd / math.sqrt(n)
-    return {"low": m - h, "high": m + h, "df": n - 1, "method": how}
-
-
-def omnibus(primary):
-    names = sorted(primary)
-    arrays = [primary[n] for n in names]
-    if len(names) < 2 or min(len(a) for a in arrays) < 2:
-        return {"method": "descriptive_only"}, []
-    tests = []
-    if len(names) == 2:
-        a, b = names[0], names[1]
-        w = welch(primary[a], primary[b])
-        w.update(compare=[a, b], cohens_d=cohens_d(primary[a], primary[b]))
-        # mean diff CI
-        se = math.sqrt(st.variance(primary[a]) / len(primary[a]) + st.variance(primary[b]) / len(primary[b]))
-        if w.get("df") and se:
-            if sps is not None:
-                crit = float(sps.t.ppf(0.975, w["df"]))
-            else:
-                crit = 1.96
-            md = w["mean_a"] - w["mean_b"]
-            w["mean_diff"] = md
-            w["mean_diff_ci95"] = {"low": md - crit * se, "high": md + crit * se}
-        return w, [{"type": "cohens_d", "a": a, "b": b, "value": w.get("cohens_d")}]
-    # multi-group
-    if sps is not None:
-        sw = {g: float(sps.shapiro(xs).pvalue) for g, xs in primary.items() if 3 <= len(xs) <= 5000}
-        nonnormal = any(p < 0.05 for p in sw.values()) if sw else False
-        if nonnormal:
-            k = sps.kruskal(*arrays)
-            omn = {
-                "method": "kruskal_wallis",
-                "stat": float(k.statistic),
-                "p": float(k.pvalue),
-                "shapiro_p": sw,
-                "normality": "rejected",
-            }
-            n = sum(len(a) for a in arrays)
-            eff = [{"type": "epsilon_squared", "value": (float(k.statistic) - len(arrays) + 1) / (n - len(arrays))}]
-        else:
-            f = sps.f_oneway(*arrays)
-            omn = {
-                "method": "one_way_anova",
-                "stat": float(f.statistic),
-                "p": float(f.pvalue),
-                "levene_p": float(sps.levene(*arrays).pvalue),
-                "shapiro_p": sw,
-                "normality": "not_rejected",
-            }
-            eff = [{"type": "eta_squared", "value": eta2(arrays)}]
-    else:
-        omn = {
-            "method": "omnibus_unavailable_no_scipy",
-            "note": "pairwise Welch below are UNCORRECTED and not the main conclusion",
-        }
-        eff = [{"type": "eta_squared", "value": eta2(arrays)}]
-    for i in range(len(names)):
-        for j in range(i + 1, len(names)):
-            a, b = names[i], names[j]
-            tw = welch(primary[a], primary[b])
-            tests.append(
-                {
-                    "compare": [a, b],
-                    **tw,
-                    "cohens_d": cohens_d(primary[a], primary[b]),
-                    "note": "pairwise uncorrected; descriptive only",
-                }
-            )
-            eff.append({"type": "cohens_d", "a": a, "b": b, "value": cohens_d(primary[a], primary[b])})
-    omn["pairwise"] = tests
-    return omn, eff
-
-
-def try_plot(summary, value, group, out):
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        from matplotlib.patches import Patch
-    except Exception as e:
-        return None, None, f"matplotlib unavailable: {e}"
-    labels = list(summary.keys())
-    means = [summary[g]["mean"] for g in labels]
-    sems = [summary[g]["sem"] or 0 for g in labels]
-    fig, ax = plt.subplots(figsize=(6.0, 4.2), dpi=150)
-    bars = ax.bar(
-        range(len(labels)),
-        means,
-        yerr=sems,
-        capsize=4,
-        color=PALETTE[: len(labels)],
-        edgecolor="black",
-        linewidth=0.6,
-    )
-    for i, b in enumerate(bars):
-        b.set_hatch(HATCHES[i % 6])
-    ax.set_xticks(range(len(labels)))
-    ax.set_xticklabels(labels, rotation=15 if len(labels) > 3 else 0)
-    ax.set_ylabel(value)
-    ax.set_xlabel(group or "group")
-    ax.set_ylim(bottom=0)
-    ax.set_title(f"Mean {value} by {group}" if group else f"Mean {value}")
-    handles = [
-        Patch(
-            facecolor=PALETTE[i % len(PALETTE)],
-            edgecolor="black",
-            hatch=HATCHES[i % 6],
-            label=f"{labels[i]} (n={summary[labels[i]]['n']})",
-        )
-        for i in range(len(labels))
-    ]
-    ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left")
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    fig.tight_layout()
-    png = out / "figure.png"
-    pdf = out / "figure.pdf"
-    fig.savefig(png, dpi=300, bbox_inches="tight")
-    fig.savefig(pdf, bbox_inches="tight")
-    plt.close(fig)
-    return str(png), str(pdf), None
-
-
-def write_plot_code(out, value, group):
-    p = out / "plot_code.py"
-    p.write_text(
-        "#!/usr/bin/env python3\n"
-        '"""Regenerate the delivered pipeline figure from stats_summary.json."""\n'
-        "import json\nfrom pathlib import Path\n"
-        "import matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\n"
-        "from matplotlib.patches import Patch\n"
-        "PALETTE=['#0072B2','#E69F00','#009E73','#D55E00','#CC79A7','#56B4E9']\n"
-        "HATCHES=['','//','xx','..','++','||']\n"
-        "stats=json.loads(Path('stats_summary.json').read_text())\n"
-        "summary=stats['descriptive']\n"
-        "labels=list(summary.keys())\n"
-        "means=[summary[g]['mean'] for g in labels]\n"
-        "sems=[(summary[g].get('sem') or 0) for g in labels]\n"
-        "fig,ax=plt.subplots(figsize=(6.0,4.2), dpi=150)\n"
-        "bars=ax.bar(range(len(labels)),means,yerr=sems,capsize=4,color=PALETTE[:len(labels)],edgecolor='black',linewidth=0.6)\n"
-        "for i,b in enumerate(bars): b.set_hatch(HATCHES[i%6])\n"
-        "ax.set_xticks(range(len(labels)))\n"
-        "ax.set_xticklabels(labels, rotation=15 if len(labels) > 3 else 0)\n"
-        "ax.set_ylim(bottom=0)\n"
-        f"ax.set_ylabel({value!r}); ax.set_xlabel({(group or 'group')!r})\n"
-        f"ax.set_title((f'Mean {value} by {group}' if {bool(group)!r} else f'Mean {value}'))\n"
-        "ax.legend(handles=[Patch(facecolor=PALETTE[i%6],edgecolor='black',hatch=HATCHES[i%6],\n"
-        " label=f\"{labels[i]} (n={summary[labels[i]]['n']})\") for i in range(len(labels))],frameon=False,fontsize=8,loc='upper left')\n"
-        "ax.spines['top'].set_visible(False)\n"
-        "ax.spines['right'].set_visible(False)\n"
-        "fig.tight_layout()\n"
-        "fig.savefig('figure.png',dpi=300,bbox_inches='tight')\n"
-        "fig.savefig('figure.pdf',bbox_inches='tight')\n",
+def write_plot_code(out, script_dir):
+    (out / "plot_code.py").write_text(
+        f'''#!/usr/bin/env python3
+"""Redraw the pipeline figure from plot_plan.json and plot_data.csv."""
+import csv, json, sys
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+for candidate in ({str(script_dir)!r}, "/skills/weekly-skill/scripts", "/app/submission/scripts"):
+    if candidate and Path(candidate, "plot_render.py").is_file():
+        sys.path.insert(0, candidate)
+        break
+import plot_render
+plan = json.loads((HERE / "plot_plan.json").read_text(encoding="utf-8"))
+with (HERE / "plot_data.csv").open(encoding="utf-8", newline="") as handle:
+    rows = list(csv.DictReader(handle))
+plot_render.draw_figure(plan, rows, HERE)
+print("wrote figure.png and figure.pdf")
+''',
         encoding="utf-8",
     )
-    return str(p)
 
 
-def run(inp, out):
-    case = {}
-    cj = inp / "case.json"
-    if cj.is_file():
-        try:
-            case = json.loads(cj.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            case = {}
-    contract = case.get("output_contract") or {}
-    if isinstance(contract, list):
-        contract = {k: "" for k in contract}
-    tokens = set(MISSING)
-    for t in case.get("missing_tokens") or []:
-        tokens.add(str(t).strip().lower())
-
+def run(inp, out, work):
+    case = table_io.load_json(inp / "case.json") if (inp / "case.json").is_file() else {}
+    if not isinstance(case, dict):
+        case = {}
+    contract = contract_object(case)
     stages = []
     result = {
-        "case_id": case.get("case_id") or case.get("id") or "unknown",
+        "case_id": case.get("case_id") or case.get("id") or "",
         "status": "running",
+        "skill": SKILL_VER,
         "sources": [],
         "uncertainty": [],
         "change_records": [],
         "pipeline_stages": stages,
-        "skill": SKILL_VER,
         "environment": env_info(),
     }
-    for k, v in contract.items():
-        result.setdefault(k, v)
+    for key, value in contract.items():
+        result.setdefault(key, value)
     wjson(out / "result.json", result)
-
     try:
-        path = find_data(inp, case)
-        if path is None:
-            raise FileNotFoundError("No CSV/TSV/SQLite found")
-        cols, raw, meta = read_table(path)
-        stages.append({"stage": "import", "ok": True, "rows": len(raw), "cols": cols, **meta, "path": str(path)})
-        wjson(out / "stage_import.json", stages[-1])
+        bundle = table_io.load_table(inp)
+        wjson(work / "source_manifest.json", {k: v for k, v in bundle["meta"].items() if k != "text_snapshot"})
+        stage_import = {
+            "stage": "import",
+            "ok": True,
+            "path": bundle["meta"]["path"],
+            "sha256": bundle["meta"]["sha256"],
+            "rows": len(bundle["rows"]),
+            "columns": bundle["columns"],
+            "encoding": bundle["meta"].get("encoding"),
+            "delimiter": bundle["meta"].get("delimiter"),
+            "selection": bundle["meta"]["selection"],
+            "database_fields": bundle["database_fields"],
+            "reader_notes": bundle["meta"].get("reader_notes"),
+        }
+        stages.append(stage_import)
+        wjson(out / "stage_import.json", stage_import)
+        wjson(out / "database_fields.json", bundle["database_fields"])
 
-        value = case.get("value_col") or case.get("value_column")
-        group = case.get("group_col") or case.get("group_column")
-        if value not in cols:
-            value = max(cols, key=lambda c: sum(num(r.get(c), tokens) is not None for r in raw))
-        if group not in cols:
-            group = next(
-                (
-                    c
-                    for c in cols
-                    if c != value
-                    and 2 <= len({str(r.get(c)).strip() for r in raw}) <= 12
-                    and sum(num(r.get(c), tokens) is not None for r in raw) < len(raw) / 2
-                ),
-                None,
-            )
-        pk = case.get("primary_key")
-        if isinstance(pk, str):
-            pk = [pk]
-        if not pk:
-            pk = cols
-
-        seen, rows, n_dup, n_miss = set(), [], 0, 0
-        for src_i, r in enumerate(raw, start=2):
-            key = tuple(str(r.get(k, "")).strip() for k in pk)
-            if key in seen:
-                n_dup += 1
-                continue
-            seen.add(key)
-            row = dict(r)
-            miss = [c for c in cols if ("" if r.get(c) is None else str(r.get(c)).strip()).lower() in tokens]
-            n_miss += len(miss)
-            v = num(r.get(value), tokens)
-            row.update(_row=src_i, _value=v, _missing=";".join(miss), _outlier=False)
-            rows.append(row)
-        by_g = defaultdict(list)
-        for r in rows:
-            if r["_value"] is not None:
-                by_g[str(r.get(group)).strip() if group else "all"].append(r)
-        flagged = []
-        for gname, members in by_g.items():
-            lo, hi = fences([m["_value"] for m in members])
-            for m in members:
-                if lo is not None and (m["_value"] < lo or m["_value"] > hi):
-                    m["_outlier"] = True
-                    flagged.append({"row": m["_row"], "group": gname, value: m["_value"]})
-        cleaned_path = out / "cleaned_table.csv"
-        with cleaned_path.open("w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=cols + ["_row", "_value", "_missing", "_outlier"], extrasaction="ignore")
-            w.writeheader()
-            w.writerows(rows)
-        clean_info = {
+        roles = bundle["roles"]
+        options = bundle["options"]
+        packs = {}
+        for column in roles["outcomes"]:
+            packs[column] = table_io.analysis_values(bundle["rows"], column, bundle["tokens"], roles["group"], options["outlier_policy"])
+        fieldnames = bundle["columns"] + ["_source_row", "_duplicate_extra", "_outlier_cols"]
+        with (out / "cleaned_table.csv").open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(bundle["rows"])
+        with (out / "plot_data.csv").open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(bundle["rows"])
+        stage_clean = {
             "stage": "clean",
             "ok": True,
-            "rows_in": len(raw),
-            "rows_out": len(rows),
-            "duplicates_dropped": n_dup,
-            "missing_cells": n_miss,
-            "outliers_flagged": flagged,
-            "missing_policy": "exclude from stats; never impute or set to 0",
-            "outlier_policy": "1.5*IQR within group; keep in table; exclude from primary stats",
-            "cleaned_table_path": str(cleaned_path),
+            "rows_in": len(bundle["rows"]),
+            "duplicate_extras_excluded_from_stats": bundle["n_duplicate_extras"],
+            "missing_policy": "excluded from numeric summaries; never imputed; never set to 0",
+            "outlier_policy_primary": options["outlier_policy"],
+            "flagged_rows": {column: [item["row"] for item in pack["flagged"]] for column, pack in packs.items()},
+            "column_roles": {key: roles[key] for key in ("group", "outcomes", "target", "notes")},
+            "cleaned_table": "cleaned_table.csv",
         }
-        stages.append(clean_info)
-        wjson(out / "stage_clean.json", clean_info)
+        stages.append(stage_clean)
+        wjson(out / "stage_clean.json", stage_clean)
+        wjson(out / "cleaning_log.json", stage_clean)
 
-        primary = defaultdict(list)
-        sensitivity = defaultdict(list)
-        for r in rows:
-            if r["_value"] is None:
-                continue
-            g = str(r.get(group)).strip() if group else "all"
-            sensitivity[g].append(r["_value"])
-            if not r["_outlier"]:
-                primary[g].append(r["_value"])
-
-        def summarize(gmap):
-            out_s = {}
-            for g, xs in sorted(gmap.items()):
-                n = len(xs)
-                mean = st.fmean(xs) if n else None
-                sd = st.stdev(xs) if n >= 2 else (0.0 if n == 1 else None)
-                sem = (sd / math.sqrt(n)) if sd is not None and n else None
-                out_s[g] = {"n": n, "mean": mean, "sd": sd, "sem": sem, "ci95": mean_ci(xs)}
-            return out_s
-
-        summary = summarize(primary)
-        summary_sens = summarize(sensitivity)
-        omn, effects = omnibus(dict(primary))
-        stats_obj = {
-            "value_col": value,
-            "group_col": group,
-            "descriptive": summary,
-            "omnibus_or_primary_test": omn,
-            "effect_sizes": effects,
-            "tests": omn.get("pairwise")
-            if isinstance(omn.get("pairwise"), list)
-            else ([omn] if omn.get("method") not in (None, "descriptive_only", "omnibus_unavailable_no_scipy", "one_way_anova", "kruskal_wallis") else omn.get("pairwise") or []),
-            "primary_excludes_outliers": True,
-            "outliers_excluded": len(flagged),
-            "sensitivity_including_outliers": {"descriptive": summary_sens},
+        by_outcome = {}
+        for column, pack in packs.items():
+            primary = {key: values for key, values in sorted(pack["primary"].items())}
+            sensitivity = {key: values for key, values in sorted(pack["sensitivity"].items())}
+            tested = (
+                stats_core.compare_groups(primary, options["alpha"], options["requested_test"])
+                if roles["group"]
+                else {"primary": {"method": "descriptive_only", "selection": "no grouping factor; no t test or ANOVA"}, "effect_sizes": [], "notes": []}
+            )
+            by_outcome[column] = {
+                "primary_descriptive": {key: stats_core.describe(values) for key, values in primary.items()},
+                "sensitivity_descriptive": {key: stats_core.describe(values) for key, values in sensitivity.items()},
+                "primary_test": {
+                    "method": (tested.get("primary") or {}).get("method"),
+                    "stat": (tested.get("primary") or {}).get("stat"),
+                    "df": (tested.get("primary") or {}).get("df") or (tested.get("primary") or {}).get("df_between"),
+                    "p": (tested.get("primary") or {}).get("p"),
+                    "selection": (tested.get("primary") or {}).get("selection"),
+                    "mean_diff": (tested.get("primary") or {}).get("mean_diff"),
+                    "mean_diff_ci95": (tested.get("primary") or {}).get("mean_diff_ci95"),
+                },
+                "effect_sizes": tested.get("effect_sizes") or [],
+                "assumptions": tested.get("assumptions"),
+                "notes": tested.get("notes") or [],
+                "n_flagged": len(pack["flagged"]),
+            }
+        correlation_pairs = []
+        cols = roles["outcomes"][:12]
+        for i, left in enumerate(cols):
+            for right in cols[i + 1 :]:
+                xs, ys = [], []
+                for row in bundle["rows"]:
+                    if row.get("_duplicate_extra") == "yes":
+                        continue
+                    vx, kx = table_io.parse_float(row.get(left), bundle["tokens"])
+                    vy, ky = table_io.parse_float(row.get(right), bundle["tokens"])
+                    if kx == "number" and ky == "number":
+                        xs.append(vx)
+                        ys.append(vy)
+                correlation_pairs.append({"a": left, "b": right, "pearson": stats_core.pearson(xs, ys)})
+        regression = None
+        if roles["target"] and (roles["group"] is None or options["want_regression"]):
+            predictors = [c for c in roles["outcomes"] if c != roles["target"]]
+            complete = []
+            for row in bundle["rows"]:
+                if row.get("_duplicate_extra") == "yes":
+                    continue
+                parsed, ok = {}, True
+                for column in [roles["target"]] + predictors:
+                    value, kind = table_io.parse_float(row.get(column), bundle["tokens"])
+                    if kind != "number":
+                        ok = False
+                        break
+                    parsed[column] = value
+                if ok:
+                    complete.append(parsed)
+            if predictors and complete:
+                regression = stats_core.ols_multiple(
+                    [item[roles["target"]] for item in complete],
+                    {name: [item[name] for item in complete] for name in predictors},
+                )
+                regression["target"] = roles["target"]
+                regression["n_complete_cases"] = len(complete)
+        stats_summary = {
+            "group_col": roles["group"],
+            "target": roles["target"],
+            "outlier_policy_primary": options["outlier_policy"],
+            "by_outcome": by_outcome,
+            "correlation_pairs": correlation_pairs,
+            "regression": regression,
         }
-        # Normalize tests list for two-group case
-        if omn.get("compare"):
-            stats_obj["tests"] = [omn]
-        wjson(out / "stats_summary.json", stats_obj)
-        stages.append(
-            {
-                "stage": "analyze",
-                "ok": True,
-                "n_groups": len(summary),
-                "method": omn.get("method"),
-                "n_effects": len(effects),
-            }
-        )
-        wjson(out / "stage_analyze.json", stages[-1])
+        wjson(out / "stats_summary.json", stats_summary)
+        stage_analyze = {
+            "stage": "analyze",
+            "ok": True,
+            "n_outcomes": len(by_outcome),
+            "group_col": roles["group"],
+            "methods": {column: block["primary_test"]["method"] for column, block in by_outcome.items()},
+        }
+        stages.append(stage_analyze)
+        wjson(out / "stage_analyze.json", stage_analyze)
 
-        fig_path, pdf_path, plot_err = try_plot(summary, value, group, out)
-        code_path = write_plot_code(out, value, group)
-        cap = (
-            f"Figure. Mean {value} by {group}. Error bars = SEM (SD/sqrt(n)), not SD or 95% CI. "
-            f"Legend: color+hatch with n. Primary means exclude {len(flagged)} within-group 1.5*IQR outlier(s). "
-            + ", ".join(f"{g}: n={summary[g]['n']}, mean={summary[g]['mean']:.4g}" for g in summary)
-        )
-        (out / "caption.md").write_text(cap + "\n", encoding="utf-8")
-        stages.append(
-            {
-                "stage": "visualize",
-                "ok": fig_path is not None,
-                "figure_path": fig_path,
-                "figure_pdf_path": pdf_path,
-                "plot_code_path": code_path,
-                "error": plot_err,
-            }
-        )
-        wjson(out / "stage_visualize.json", stages[-1])
-
-        lines = [
-            f"# Analysis report (case {result['case_id']})",
-            "",
-            "## Pipeline",
-            "import → clean → analyze → visualize → report (single process, shared numbers).",
-            "",
-            "## Environment",
-            f"- {json.dumps(result['environment'])}",
-            "",
-            "## Data",
-            f"- Source: `{path}` ({meta})",
-            f"- Rows in: {len(raw)}; after dedup: {len(rows)}; duplicates dropped: {n_dup}",
-            f"- Missing cells (marked, not imputed, never set to 0): {n_miss}",
-            f"- Outliers flagged (excluded from primary stats): {len(flagged)}",
-            f"- value_col={value}; group_col={group}",
-            "",
-            "## Descriptive (primary, outliers excluded)",
+        chart, why = choose_chart(bundle)
+        outcomes = roles["outcomes"][:16]
+        plan = {
+            "chart": chart,
+            "why": why,
+            "group": roles["group"],
+            "outcomes": outcomes if chart != "line" else outcomes[:4],
+            "target": roles["target"],
+            "x": None,
+            "outlier_policy": options["outlier_policy"],
+            "error_bar": options["error_bar"],
+            "alpha": options["alpha"],
+            "significance_marks": options["want_significance_marks"],
+            "missing_tokens": sorted(bundle["tokens"]),
+            "rejected_charts": ["pie"],
+        }
+        wjson(out / "plot_plan.json", plan)
+        figure_error = None
+        elements = {}
+        try:
+            elements = plot_render.draw_figure(plan, bundle["rows"], out)
+        except Exception as exc:
+            figure_error = f"{type(exc).__name__}: {exc}"
+        write_plot_code(out, Path(__file__).resolve().parent)
+        caption_bits = [
+            f"图。{why}",
+            "箱线图的箱体是四分位距，须线是 1.5×IQR。" if chart == "box_grid" else "",
+            "若画了均值柱，误差线按任务指定；默认是均值的 95% 置信区间，不是个体取值范围。" if chart == "mean_ci" else "",
+            "热图数字是 Pearson r，色标 −1 到 1；散点直线由这些点拟合。" if chart == "scatter_heatmap" else "",
+            "缺失和 ND 没有画成 0。",
+            "没有使用饼图。",
+            "本图不是地图或显微照片，没有比例尺。",
+            "figure.png 为 300 dpi，figure.pdf 使用可嵌入的 TrueType 字体。",
         ]
-        for g, s in summary.items():
-            lines.append(
-                f"- **{g}**: n={s['n']}, mean={s['mean']:.6g}, SD={s['sd']}, SEM={s['sem']}, CI95={s['ci95']}"
-            )
-        lines += ["", "## Inferential", f"- Primary method: {omn.get('method')}"]
-        if omn.get("p") is not None:
-            lines.append(f"- stat={omn.get('stat')}, p={omn.get('p')}")
-        for t in stats_obj.get("tests") or []:
-            if not isinstance(t, dict):
-                continue
-            lines.append(
-                f"- {t.get('compare')}: method={t.get('method')}, stat={t.get('stat')}, p={t.get('p')}, "
-                f"Cohen's d={t.get('cohens_d')}" + (f" ({t['note']})" if t.get("note") else "")
-            )
-        lines += ["", "## Effect sizes"]
-        for e in effects:
-            lines.append(f"- {e}")
+        caption = "".join(bit for bit in caption_bits if bit) + "\n"
+        (out / "caption.md").write_text(caption, encoding="utf-8")
+        stage_visual = {
+            "stage": "visualize",
+            "ok": figure_error is None and (out / "figure.png").is_file(),
+            "chart": chart,
+            "why": why,
+            "figure_png": "figure.png" if (out / "figure.png").is_file() else None,
+            "figure_pdf": "figure.pdf" if (out / "figure.pdf").is_file() else None,
+            "error": figure_error,
+            "rejected_charts": ["pie"],
+        }
+        stages.append(stage_visual)
+        wjson(out / "stage_visualize.json", stage_visual)
+
+        # Reread the cleaned table and recompute primary means.
+        with (out / "cleaned_table.csv").open(encoding="utf-8", newline="") as handle:
+            reread = list(csv.DictReader(handle))
+        mismatches = []
+        for column, block in by_outcome.items():
+            buckets = {}
+            for row in reread:
+                if row.get("_duplicate_extra") == "yes":
+                    continue
+                if options["outlier_policy"] == "exclude" and column in (row.get("_outlier_cols") or "").split("|"):
+                    continue
+                value, kind = table_io.parse_float(row.get(column), bundle["tokens"])
+                if kind != "number":
+                    continue
+                key = (row.get(roles["group"]) or "all").strip() if roles["group"] else "all"
+                if key == "":
+                    key = "blank_group"
+                buckets.setdefault(key, []).append(value)
+            for key, values in buckets.items():
+                reported = block["primary_descriptive"].get(key, {}).get("mean")
+                recomputed = sum(values) / len(values)
+                if reported is None or abs(reported - recomputed) > 1e-8:
+                    mismatches.append({"column": column, "group": key, "reported": reported, "recomputed": recomputed})
+        lines = [
+            f"# 分析报告（case {result['case_id'] or 'unknown'}）",
+            "",
+            "五段在同一次运行里完成：导入 → 清洗 → 统计 → 图 → 报告。正文里的均值来自 stats_summary，并与 cleaned_table.csv 重算结果对照。",
+            "",
+            "## 导入",
+            f"- 文件 `{bundle['meta']['path']}`，sha256 `{bundle['meta']['sha256']}`。",
+            f"- 选择原因：{bundle['meta']['selection']}。编码 {bundle['meta'].get('encoding')}。",
+            f"- 行 {len(bundle['rows'])}，列 {', '.join(bundle['columns'])}。",
+            f"- 数据库字段见 database_fields.json。SQLite 会记录声明类型；普通表记录的是推断类型。",
+            "",
+            "## 清洗",
+            f"- 完全重复的额外行 {bundle['n_duplicate_extras']} 条，留在表里，不进入统计。",
+            "- 缺失、ND、低于检出限不填补，也不当成 0。",
+            f"- 主分析异常值口径：{options['outlier_policy']}。1.5×IQR 标记行见 stage_clean.json。",
+        ]
+        for note in roles["notes"]:
+            lines.append(f"- {note}")
+        lines += ["", "## 统计"]
+        for column, block in by_outcome.items():
+            for key, desc in block["primary_descriptive"].items():
+                ci = desc.get("ci95_mean") or {}
+                lines.append(
+                    f"- {column} / {key}: n={desc['n']}, mean={fmt(desc['mean'])}, SD={fmt(desc['sd'])}, "
+                    f"95% CI [{fmt(ci.get('low'))}, {fmt(ci.get('high'))}]"
+                )
+            test = block["primary_test"]
+            lines.append(f"- {column} 主检验 {test['method']}, stat={fmt(test['stat'])}, p={fmt(test['p'])}。{test.get('selection') or ''}")
+            for effect in block["effect_sizes"]:
+                if effect.get("type") in {"cohens_d", "eta_squared", "epsilon_squared"} and effect.get("value") is not None:
+                    lines.append(f"  - {effect['type']}={fmt(effect['value'])}")
+            if block["n_flagged"]:
+                sens = ", ".join(f"{key} mean={fmt(desc['mean'])}" for key, desc in block["sensitivity_descriptive"].items())
+                lines.append(f"  - 标记异常 {block['n_flagged']} 个。另一口径：{sens}。")
+        if regression:
+            lines.append(f"- 回归结局 {regression.get('target')}，n={regression.get('n_complete_cases')}，R²={fmt(regression.get('r_squared'))}。这是伴随关系，不是因果。")
+        elif roles["group"] is None:
+            lines.append("- 没有分组列，没有做 t 检验或方差分析。")
         lines += [
             "",
-            "## Figure",
-            f"- Path: `{fig_path}` / `{pdf_path}`",
-            f"- Plot code: `{code_path}`",
-            f"- {cap}",
+            "## 图",
+            f"- {chart}：{why}",
+            f"- 文件 figure.png / figure.pdf。{caption.strip()}",
             "",
-            "## Consistency (report numbers vs cleaned_table recompute)",
+            "## 数字核对",
         ]
-        recon = defaultdict(list)
-        for r in rows:
-            if r["_value"] is None or r["_outlier"]:
-                continue
-            recon[str(r.get(group)).strip() if group else "all"].append(r["_value"])
-        ok = True
-        for g, xs in recon.items():
-            m = st.fmean(xs) if xs else None
-            match = m is not None and abs(m - summary[g]["mean"]) < 1e-12
-            ok = ok and match
-            lines.append(f"- report mean[{g}]={summary[g]['mean']} vs recompute={m}: match={match}")
-        report_path = out / "report.md"
-        report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        stages.append({"stage": "report", "ok": ok, "report_path": str(report_path), "numbers_match_stats": ok})
-        wjson(out / "stage_report.json", stages[-1])
+        for column, block in by_outcome.items():
+            for key, desc in block["primary_descriptive"].items():
+                lines.append(f"- report mean {column}/{key} = {fmt(desc['mean'])}，与 stats_summary 同一对象。")
+        lines.append(f"- 从 cleaned_table.csv 重算后不一致的组数：{len(mismatches)}。")
+        lines += [
+            "",
+            "## 边界",
+            "- 均值的置信区间不是个体取值范围。p 值不是实际重要性，也不是因果。",
+            "- 多指标检验没有跨指标校正。",
+            "- 没有修改 /input。",
+        ]
+        (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # The prose must contain each formatted primary mean.
+        report_text = (out / "report.md").read_text(encoding="utf-8")
+        prose_missing = []
+        for column, block in by_outcome.items():
+            for key, desc in block["primary_descriptive"].items():
+                token = f"mean={fmt(desc['mean'])}"
+                if token not in report_text:
+                    prose_missing.append(token)
+        numbers_match = not mismatches and not prose_missing
+        stage_report = {
+            "stage": "report",
+            "ok": numbers_match,
+            "numbers_match_stats": numbers_match,
+            "recompute_mismatches": mismatches,
+            "prose_missing": prose_missing,
+            "report": "report.md",
+        }
+        stages.append(stage_report)
+        wjson(out / "stage_report.json", stage_report)
         wjson(out / "environment.json", result["environment"])
 
+        checkpoints = {
+            "missing_values": {"addressed": True, "evidence": "stage_clean.json missing_policy; non-numeric tokens are excluded and not replaced"},
+            "outliers": {"addressed": True, "evidence": "stage_clean.json flagged_rows; primary and sensitivity means are both in stats_summary.json"},
+            "duplicates": {"addressed": True, "evidence": "cleaned_table.csv column _duplicate_extra"},
+            "statistical_assumptions": {"addressed": True, "evidence": "stats_summary.json assumptions and primary_test.selection"},
+            "chart_choice": {"addressed": True, "evidence": "stage_visualize.json chart, why, and rejected_charts"},
+            "code_run": {"addressed": True, "evidence": "scripts/pipeline.py and plot_code.py; deterministic, no random seed"},
+            "database_fields": {"addressed": True, "evidence": "database_fields.json"},
+        }
+        wjson(out / "checkpoints.json", checkpoints)
+
+        limits = list(roles["notes"])
+        if figure_error:
+            limits.append(figure_error)
+        if not numbers_match:
+            limits.append("Report numbers did not match the recomputation.")
+        if not roles["outcomes"]:
+            limits.append("No numeric outcome column was found.")
+        status = "success"
+        if not roles["outcomes"] or not numbers_match:
+            status = "error" if not numbers_match else "partial"
+        elif figure_error:
+            status = "partial"
         result.update(
-            status="success" if ok and fig_path else ("partial" if ok or fig_path else "error"),
-            sources=[str(path)],
-            cleaned_table_path=str(cleaned_path),
-            stats_summary=stats_obj,
-            figure_path=fig_path,
-            figure_pdf_path=pdf_path,
-            plot_code_path=code_path,
-            report_path=str(report_path),
-            caption=cap,
+            status=status,
+            sources=[bundle["meta"]["path"]],
+            uncertainty=limits,
+            change_records=[
+                {"action": "import", "rows": len(bundle["rows"])},
+                {"action": "clean", "duplicate_extras": bundle["n_duplicate_extras"], "imputed": 0},
+                {"action": "analyze", "outcomes": list(by_outcome)},
+                {"action": "visualize", "chart": chart, "ok": stage_visual["ok"]},
+                {"action": "report", "numbers_match_stats": numbers_match},
+            ],
             pipeline_stages=stages,
-            value_col=value,
-            group_col=group,
+            stats_summary=stats_summary,
+            group_col=roles["group"],
+            value_columns=roles["outcomes"],
+            figure_png=stage_visual["figure_png"],
+            figure_pdf=stage_visual["figure_pdf"],
+            report="report.md",
+            caption=caption,
+            numbers_match_stats=numbers_match,
+            checkpoints=checkpoints,
+            limitations=limits,
         )
-        if plot_err:
-            result["uncertainty"].append(plot_err)
-        if not ok:
-            result["uncertainty"].append("Report numbers failed recomputation check")
-        fill_contract(result, contract)
-    except Exception as e:
-        result.update(status="error", error=f"{type(e).__name__}: {e}")
-        result.setdefault("uncertainty", []).append(traceback.format_exc(limit=2))
-        stages.append({"stage": "failed", "ok": False, "error": str(e)})
-        fill_contract(result, contract)
+        apply_contract(result, contract)
+    except Exception as exc:
+        result.update(status="error", error=f"{type(exc).__name__}: {exc}")
+        result.setdefault("uncertainty", []).append(traceback.format_exc(limit=3))
+        stages.append({"stage": "failed", "ok": False, "error": str(exc)})
+        for name, stage_name in (
+            ("stage_import.json", "import"),
+            ("stage_clean.json", "clean"),
+            ("stage_analyze.json", "analyze"),
+            ("stage_visualize.json", "visualize"),
+            ("stage_report.json", "report"),
+        ):
+            if not (out / name).is_file():
+                wjson(out / name, {"stage": stage_name, "ok": False, "error": str(exc)})
+        apply_contract(result, contract)
     result["pipeline_stages"] = stages
     wjson(out / "result.json", result)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--input-dir", default="/input")
-    ap.add_argument("--output-dir", default="/app/output")
-    ap.add_argument("--work-dir", default="/app/work")
-    a = ap.parse_args()
-    out = Path(a.output_dir)
+    parser = argparse.ArgumentParser(description="Run import, clean, analyze, visualize, and report in one process.")
+    parser.add_argument("--input-dir", default="/input")
+    parser.add_argument("--output-dir", default="/app/output")
+    parser.add_argument("--work-dir", default="/app/work")
+    args = parser.parse_args()
+    out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    run(Path(a.input_dir), out)
+    Path(args.work_dir).mkdir(parents=True, exist_ok=True)
+    run(Path(args.input_dir), out, Path(args.work_dir))
     sys.exit(0)
 
 

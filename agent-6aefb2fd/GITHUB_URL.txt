@@ -1,2 +1,2 @@
-https://github.com/liangjian1121/buct-bohr-p2-skills/tree/main/agent-6aefb2fd
+https://github.com/liangjian1121/buct-bohr-p2-skills/tree/cursor/p2-skill-adversarial-10ec/agent-6aefb2fd
 submission/SKILL.md

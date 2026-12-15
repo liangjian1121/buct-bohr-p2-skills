@@ -1,42 +1,54 @@
 ---
 name: sci-multistep-pipeline
 description: >
-  把科研表从导入做到报告：同一进程串起清洗、描述/检验（含效应量与 CI）、出图（PNG/PDF+图注+绘图代码）与报告，
-  报告数字与统计结果同源并可重算。在需要端到端可复核的多步骤数据分析、而不是单点脚本时使用。
+  Run one scientific table through import, cleaning, statistics, a real figure,
+  and a report whose numbers are copied from the same result object and checked
+  against the cleaned table. Missing values are not imputed. Group tests are
+  used only with a grouping column. Use when the case needs the whole chain,
+  not a single script.
 ---
 
-# 科研多步骤数据分析（单脚本五段）
+# 科研多步骤数据分析（导入、清洗、统计、图、报告）
 
-一条命令：import → clean → analyze → visualize → report。每段写 `stage_*.json`，报告从同一结果对象回填数字。
+五段在同一次运行里完成。报告里的均值必须来自这次算出的 `stats_summary.json`，不要手写另一套数字。
 
-## 调用
+## 先运行这一条命令
 
 ```bash
-SKILL_ROOT=/app/submission
-[ -f "$SKILL_ROOT/scripts/pipeline.py" ] || SKILL_ROOT=/skills/weekly-skill
-python "$SKILL_ROOT/scripts/pipeline.py" --input-dir /input --output-dir /app/output
+mkdir -p /app/work /app/output
+if [ -f /skills/weekly-skill/scripts/pipeline.py ]; then
+  python /skills/weekly-skill/scripts/pipeline.py --input-dir /input --output-dir /app/output --work-dir /app/work
+elif [ -f /app/submission/scripts/pipeline.py ]; then
+  python /app/submission/scripts/pipeline.py --input-dir /input --output-dir /app/output --work-dir /app/work
+else
+  echo "pipeline.py missing" > /app/output/run_log.txt
+fi
 ```
 
-1. 读 `/input/case.json` 与 `task.md`；数据来自 `data_path` 或 `/input` 下 CSV/TSV/SQLite。
-2. 启动后立刻写 `result.json`（含 `case_id` 与 `output_contract`）。失败也写状态，退出码 0。
-3. 不修改 `/input`。
+脚本读取 `/input/case.json`、`/input/task.md` 和 CSV/TSV/SQLite。不要修改 `/input`。某一段失败时，已经完成的段仍写入 `stage_*.json`，`result.json` 使用 `partial` 或 `error`。退出码为 0。
+
+图可以重画：`cd /app/output && python plot_code.py`。
 
 ## 五段规则
 
-1. **import**：读表；SQLite 取按名排序的第一张表；记录行列与来源。
-2. **clean**：缺失标记排除、不填补、不当 0；按主键去重；组内 1.5×IQR 异常标记保留在 `cleaned_table.csv`。
-3. **analyze**：主分析排除已标记异常；描述统计 + CI；两组 Welch（含均值差 CI）；多组 ANOVA/Kruskal（有 scipy）或标明未校正两两；Cohen's d / η² / ε²；另给敏感性描述。
-4. **visualize**：均值±SEM 柱图（Okabe–Ito + hatch + 图例）→ `figure.png`/`figure.pdf` + `plot_code.py`；图注定义 SEM。
-5. **report**：`report.md` 中的均值从 `stats_summary` 写入，并对照清洗表重算，`numbers_match_stats` 必须为 true。
+1. **导入。** 读表，记录编码、分隔符、行列、sha256。SQLite 列出每张表的声明类型，并选择行数最多的非字典表。字段角色写进 `stage_import.json` 和 `database_fields.json`。
+2. **清洗。** 缺失、ND、`-999`、低于检出限不填补、不当 0。完全重复的后出现行标记 `_duplicate_extra`，留在 `cleaned_table.csv`，不进入统计。1.5×IQR 异常只标记。任务写明剔除时，主分析才排除它们，另一口径仍保留。
+3. **统计。** 每个数值列给出 n、均值、样本标准差、均值的 95% 置信区间。有分组列才做 Welch/Mann–Whitney 或 ANOVA/Kruskal，并给出效应量。没有分组列时不做 t 检验，改为相关和线性回归，并写明不是因果。
+4. **图。** 有分组用箱线图；任务要求柱状图时用定义清楚的误差线；没有分组用相关热图和散点。不画饼图。写出 300 dpi PNG、PDF、图注和 `plot_code.py`。matplotlib 不可用时不伪造图片。
+5. **报告。** `report.md` 的均值从 `stats_summary` 写入，再从 `cleaned_table.csv` 重算。`stage_report.json` 的 `numbers_match_stats` 必须为 true 才算这一段成功。
 
-## 输出（/app/output）
+## 输出文件（都在 /app/output）
 
-`result.json`、`cleaned_table.csv`、`stats_summary.json`、`figure.png`、`figure.pdf`、`plot_code.py`、`caption.md`、`report.md`、`environment.json`、`stage_{import,clean,analyze,visualize,report}.json`。
+`result.json`、`cleaned_table.csv`、`plot_data.csv`、`stats_summary.json`、`figure.png`、`figure.pdf`、`plot_code.py`、`plot_plan.json`、`caption.md`、`report.md`、`checkpoints.json`、`database_fields.json`、`cleaning_log.json`、`environment.json`、`stage_import.json`、`stage_clean.json`、`stage_analyze.json`、`stage_visualize.json`、`stage_report.json`。
+
+`result.json` 含 `case_id`、`status`、`sources`、`uncertainty`、`change_records`、五段状态和 `output_contract` 字段。`checkpoints.json` 对应缺失值、异常值、重复记录、统计假设、图表选择、代码运行、数据库字段，每项指向证据文件，不是分数。
 
 ## 依赖与边界
 
-标准库必可跑通清洗与统计；出图需要 matplotlib。scipy 可选（有则 ANOVA/Kruskal/t 临界值）。
-不适用：复杂实验设计、多重比较正式校正、多表 join 编排。
-公开案例字段以运行时 `case.json` 为准。
+统计可用标准库。出图需要 matplotlib。SciPy 可选，有则用于 Shapiro 和与 t/F 尾概率对照。无随机数。
 
-最小示例（示意，非正式案例）：本地合成分组 CSV，按上面命令运行，五段 `ok=true` 且报告数字匹配。
+不适用：混线性模型、跨指标的正式多重校正、任务没有写明的多表连接。空表或找不到文件时 `status=error`。
+
+## 最小示例（示意，不是正式案例）
+
+一张带 species 的小表。运行上面的命令后，五个 `stage_*.json` 的 `ok` 应为 true，`report.md` 里的均值与 `stats_summary.json` 一致。不要把示意均值写进正式案例。

@@ -1,2 +1,2 @@
-https://github.com/liangjian1121/buct-bohr-p2-skills/tree/main/challenge-9562cc8d
+https://github.com/liangjian1121/buct-bohr-p2-skills/tree/cursor/p2-skill-adversarial-10ec/challenge-9562cc8d
 submission/SKILL.md

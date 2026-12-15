@@ -2,12 +2,12 @@
 
 ## 好任务
 
-科研需求常是「表 → 清洗 → 统计 → 图 → 说明」一整条链。基础 Agent 容易漏步骤、口径不一致，或报告数字对不上表。
+一个科研问题通常要连续完成导入、清洗、统计、作图和报告。任一段口径不同，报告里的数字和图就会对不上。
 
 ## 好作品
 
-`SKILL.md` + 单脚本 `scripts/pipeline.py`。五段在同一进程串通，每段落盘；缺失不填补；异常标记后主分析排除；报告与 `stats_summary` 同源并重算核对。`result.json` 尽早写出。
+`submission/SKILL.md` 要求先运行 `scripts/pipeline.py`。五段写进 `stage_import.json` 到 `stage_report.json`。缺失不填补。有分组才做组间检验；没有分组则做相关和回归。图由和可视化技能相同的绘图函数生成。`report.md` 的均值来自 `stats_summary.json`，再从 `cleaned_table.csv` 重算，`numbers_match_stats` 记录是否一致。
 
 ## 好效果
 
-本地合成样例（非正式案例）：五段均 ok；重复 1、缺失 1、异常 2 有记录；setosa 主均值 4.94；`numbers_match_stats=true`；产出 `figure.png` 与 `report.md`。**未跑官方 3 个案例**，不声称官方分数。
+本地合成样例（不是官方案例）上：五段 `ok` 都为 true，`numbers_match_stats` 为 true。同一张带 species 的表，本流水线的 setosa 均值与统计分析脚本的均值一致（都是 4.825）。全数值表没有被做成 t 检验，图是热图加散点。`plot_code.py` 能重画。空输入为 `status=error`，并仍写出阶段文件。没有跑官方 3 个案例，不声称官方分数。

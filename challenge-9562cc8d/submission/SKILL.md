@@ -1,47 +1,62 @@
 ---
 name: sci-viz-rule-plot
 description: >
-  把科研表做成可投稿图件：按分析目的选图型（默认分组比较用均值±SEM 柱图，拒绝无序分类饼图），
-  导出 PNG/PDF、图注、图例、可选显著性标注与绘图代码，并核对图上均值与源汇总一致。需要实际出图而不是文字建议时使用。
+  Draw a scientific figure from a table or SQLite database, with PNG, PDF,
+  caption, plotting code, and a check that the plotted numbers match the rows.
+  Choose box plots for grouped measurements, scatter and a correlation heatmap
+  when there is no group, and never a pie chart for an unordered comparison.
+  Use when the case must deliver an actual figure rather than chart advice.
 ---
 
-# 科研数据可视化（规则选图 + 真出图）
+# 科研数据可视化（选图、出图、核对）
 
-不是给建议，而是一条命令产出图、图注、绘图代码和数据核对。
+必须写出图，而不是只建议“可以用柱状图”。图上的数从输入表计算。不要把缺失画成 0，不要画饼图来比较无序分组。
 
-## 调用
+## 先运行这一条命令
 
 ```bash
-SKILL_ROOT=/app/submission
-[ -f "$SKILL_ROOT/scripts/plot.py" ] || SKILL_ROOT=/skills/weekly-skill
-python "$SKILL_ROOT/scripts/plot.py" --input-dir /input --output-dir /app/output
+mkdir -p /app/work /app/output
+if [ -f /skills/weekly-skill/scripts/plot.py ]; then
+  python /skills/weekly-skill/scripts/plot.py --input-dir /input --output-dir /app/output --work-dir /app/work
+elif [ -f /app/submission/scripts/plot.py ]; then
+  python /app/submission/scripts/plot.py --input-dir /input --output-dir /app/output --work-dir /app/work
+else
+  echo "plot.py missing" > /app/output/run_log.txt
+fi
 ```
 
-1. 读 `/input/case.json` 与 `task.md`。脚本从 `data_path` 找 CSV/TSV/SQLite；没有就扫 `/input`。
-2. `value_col` / `group_col` / `chart_goal` 以案例为准；缺失时用简单启发式。
-3. 启动后立刻写 `/app/output/result.json`（含 `case_id` 与 `output_contract` 字段）。失败也写 `status=error`，退出码 0。
-4. 不修改 `/input`。
+脚本读取 `/input/case.json`、`/input/task.md` 和表。不要修改 `/input`。没有 matplotlib 时不要伪造 PNG，把原因写进 `result.json`。退出码为 0。
 
-## 规则
+重画已生成的图：
 
-1. 缺失（空、NA、-999 等）不进图上统计，**不填 0、不填补**。
-2. 完全重复行去掉并计数。
-3. 组内 1.5×IQR 异常：**主图均值排除**；全文均值写入 `group_summary_including_outliers.json`；图注写明排除了哪些值。
-4. 图型：`group_compare` → 均值柱 + SEM；`distribution` → 直方图；类别过多 → 箱线；拒绝用饼图做无序分类比较。
-5. 误差线在图注中定义为 **SEM = SD/√n**（不是 SD，也不是 95% CI）。
-6. 配色用 Okabe–Ito，并加 hatch + **图例**（含 n）；y 轴基线从 0（柱图）。
-7. 组数 2–4 时在柱图上加未校正 Welch p 括号标注（仅描述，不作多重比较结论）。
-8. 导出 `figure.png`（300 dpi）与 `figure.pdf`；写出 `plot_code.py`、`caption.md`、`plot_data.csv`。
-9. `data_element_check` 核对图上各组均值与源汇总是否一致。
+```bash
+cd /app/output && python plot_code.py
+```
 
-## 输出（/app/output）
+## 图怎么选
 
-`result.json`、`figure.png`、`figure.pdf`、`caption.md`、`plot_code.py`、`plot_data.csv`、`group_summary.json`、`group_summary_including_outliers.json`、`environment.json`。
+1. 有分组列：默认分组箱线图（箱体=四分位距，须线=1.5×IQR）。任务写明柱状图时改为均值柱，误差线默认是均值的 95% 置信区间；任务如果指定 SEM 或标准差，就改成那一种，并在图注里写明定义。
+2. 没有分组、有多列数值：Pearson 相关热图（色标固定 −1 到 1，格子里标注 r）加上与目标列相关最强的散点和拟合直线。
+3. 任务写分布：直方图。任务写趋势：按有序横轴连线。
+4. 不画饼图。类别多时分面，不把所有类挤成一条无法阅读的图例。单栏约 89 mm，多面板约 183 mm，字号不低于 9 pt。
+5. 显著性括号只在任务要求标记时绘制，并使用 Holm 校正后的 Welch p，图注说明这不是跨指标的校正。
+6. 配色用 Okabe–Ito，并加斜线，便于灰度和色觉差异读者区分。中文优先使用已安装的 WenQuanYi Micro Hei。PNG 为 300 dpi，PDF 使用 TrueType（pdf.fonttype=42）。
+7. `data_element_check.json` 用原表重算均值、相关或斜率，核对图上的数。
+
+缺失、ND 和无法解析的值不进入图上统计。异常值默认画入主图；任务写明剔除时，主图排除它们，行仍留在 `plot_data.csv`。
+
+## 输出文件（都在 /app/output）
+
+`result.json`、`figure.png`、`figure.pdf`、`caption.md`、`plot_code.py`、`plot_plan.json`、`plot_data.csv`、`group_summary.json`、`data_element_check.json`、`plotted_elements.json`、`environment.json`、`run_log.txt`。
+
+`result.json` 含 `case_id`、`status`、`sources`、`uncertainty`、`change_records` 和 `output_contract` 字段。图注要能脱离正文读懂：编码、n、误差线或须线的定义、导出规格。本图不是地图或显微照片，图注会写明没有比例尺。
 
 ## 依赖与边界
 
-需要 `matplotlib`（评测环境应已预装 scientific-python / 绘图栈）。scipy 可选（用于更准的 p）。无 pandas。全程确定性。
-不适用：多面板期刊拼图排版、地图、三维图、需要人工审美定稿的插图。
-`output_contract` 字段以运行时 `case.json` 为准并原样保留键。
+需要 matplotlib（以及它依赖的 numpy）。SciPy 可选。无 pandas。
 
-最小示例（示意，非正式案例）：本地合成分组 CSV，按上面命令运行，得到 PNG/PDF + 图注。
+不适用：地图、三维图、多页期刊拼版、需要人工改审美的插图。导出失败时保留数据和计划，不生成假图片。
+
+## 最小示例（示意，不是正式案例）
+
+一张带 species 的小表。运行上面的命令后应得到 `figure.png`、`figure.pdf` 和写明须线定义的 `caption.md`。不要把示意图当成正式案例结果。
