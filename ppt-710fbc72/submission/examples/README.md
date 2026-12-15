@@ -1,8 +1,15 @@
-# 示例说明（示意，非正式 Harbor 案例）
+# 示例说明
 
-本地自检：`local-fixtures/`  
-含自建 `template.pptx`（widescreen）与合成论文/outline。非正式案例。
+接口说明。提交包里没有模板二进制，也没有预制页稿。
 
-无 outline：仅论文 + 模板亦可；脚本从论文抽短主张，不粘贴段落/表格语法。
+```bash
+python submission/scripts/build_deck.py \
+  --skill-root submission \
+  --input-dir /input \
+  --work-dir /tmp/work \
+  --output-dir /tmp/out
+```
 
-成功标志：`template_inheritance.json` 中 `slide_width` 与模板一致，且 `pages[].layout_name` 来自模板版式表。
+`/input` 必须有 `template.pptx` 或 `case.template_path` 指向的 pptx，以及论文或大纲。没有模板时 `result.json` 的 `status` 为 `failed`。
+
+成功时看 `template_inheritance.json` 的 `slide_width` 是否与模板一致，以及 `layout_audit.json` 的 `deviations`。
