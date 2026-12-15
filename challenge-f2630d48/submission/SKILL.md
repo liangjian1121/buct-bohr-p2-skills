@@ -1,9 +1,10 @@
 ---
 name: figure-label-fix-bilingual
 description: >
-  按给定纠正表或中英对照表修正科研图文字标签，并做中/英/双语排版。
-  优先用脚本改 SVG 文本节点；不得自行翻译术语、不得删科学限定语、不得因提示词是中文就改语言版本。
-  缺译文报错；非目标图形做指纹核对。产出更新后的图稿、label_check.json 与 result.json。
+  按给定纠正表或中英对照表修正科研图文字标签，并做中文、英文或双语排版。
+  优先改可编辑 SVG 的文本节点；长标签换行但不删科学限定语。语言版本只看案例字段，不看提问语言。
+  缺译文就报错，不编造翻译。写完后从输出文件读回文字，核对 required 与 measured。
+  产出更新后的图稿、label_check.json 与 result.json。
 ---
 
 # 文字修正与中英双语排版
@@ -29,26 +30,30 @@ description: >
 ```bash
 SKILL_ROOT=/app/submission
 [ -f "$SKILL_ROOT/scripts/fix_labels.py" ] || SKILL_ROOT=/skills/weekly-skill
-python "$SKILL_ROOT/scripts/fix_labels.py" \
+python3 "$SKILL_ROOT/scripts/fix_labels.py" \
   --input-dir /input --work-dir /app/work --output-dir /app/output
 ```
 
-脚本按 id 或旧文本匹配替换；`en`/`zh` 写单行；`bilingual` 用上下两行 tspan（中上英下，并略上移锚点以免叠线）。写出 `label_check.json` 逐条记录，并附 `non_target_graphics` 指纹。
+脚本按 id、去空白后的旧文本，或被标点隔开的词来替换。短的中文或英文仍是一个 text 节点；超宽标签按节点或画布宽度换行，不删字符。双语用中文在上、英文在下的 tspan。写完后重新打开 SVG，把 `label_check.json` 里每条的 `required`、`measured`、`pass` 填上，并附上非目标图形指纹。
 
 缺 `new_en`/`new_zh`（相对当前 language_version）→ 该条 `action=skip` + `missing_translation`，整体 `status=error`，**不编造译文**。
 
 ## 分支 B：位图 / 必须生图
 
-1. 脚本若检测到非 SVG，写入 `status=needs_image_gen`，**不伪造图稿**。
-2. Agent 列出每个目标标签的最终字符串（已由输入给定），禁止模型“意译”。
-3. 提示词写明：只改这些文字；其余像素级结构、颜色、指示线保持不变；语言版本 = case 指定值。
-4. 生图后对照表做逐标签核对，写入 `label_check.json`；有任一标签不符或缺译文则 `status=error`。
-5. 若案例允许/要求 SVG，优先描摹或重排文字层，而不是只交一张栅格。
+脚本遇到非 SVG 时写 `status=needs_image_gen` 后退出，并且不生成图片。这不是完成。
+
+1. 每个目标标签的最终字符串只能来自纠正表。不要意译，不要补表里没有的一侧。
+2. 提示词写明：只改这些文字；其余结构、颜色、指示线保持不变；语言版本等于 case 的 `language_version`，不要因为提示词是中文就把英文图改成中文。
+3. 生图文件写入 `/app/output/`。然后打开图，逐条读出标签，写入 `label_check.json` 的 `measured`。`pass` 只有在读到的文字和表内字符串一致时才为 true。读不到就写 `measured: null` 和 `pass: false`，不要猜。
+4. 有任一标签不符或缺译文时，`result.json` 的 `status` 为 `error`。
+5. 案例要求 SVG 时，给出带文字层的 SVG，不要只交栅格。
 
 ## 双语排版规则
 
-- 长标签：先按对照表全文排，可换行，不删词。
-- 字号：用 case/纠正表 fonts；双语时两行都要可读，避免压住非目标图形；若原位置空间不够，沿远离关键图形的方向微移文字，不移动图形。
+- 长标签按对照表全文排。脚本在节点或画布宽度内换行，不删词，不删 anhydrous、in situ、under Ar 这类限定语。
+- 英文或中文的短标签仍是单个 text 节点。双语是中文在上、英文在下。
+- 字号只用 case 或纠正表里的 fonts。换行后从写出的 SVG 读回文字，`label_check.json` 里 `required` 与 `measured` 去掉空白后必须一致。
+- 不移动非文字图形。指定了 id 但图里没有该 id 时，该条 `pass` 为 false。
 
 ## 限制
 

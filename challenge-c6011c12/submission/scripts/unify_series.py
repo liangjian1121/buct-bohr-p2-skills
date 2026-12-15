@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -50,7 +51,85 @@ def find_case(input_dir: Path) -> tuple[dict, Path]:
 
 
 def stage_of(el: ET.Element) -> str | None:
-    return el.get("data-stage") or el.get("data-object") or el.get("data_stage")
+    return el.get("data-stage") or el.get("data-object") or el.get("data_stage") or el.get("data-id")
+
+
+def normalize_style(raw: dict) -> dict:
+    """Accept the field names used by the local fixtures and a few common aliases.
+
+    Only keys present in the input are copied. No palette is invented.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("style config must be a JSON object")
+    style = dict(raw)
+    font = style.get("font")
+    if isinstance(font, dict):
+        style.setdefault("font_family", font.get("family") or font.get("name"))
+        if font.get("size") is not None:
+            style.setdefault("font_size", font.get("size"))
+        if font.get("fill") or font.get("color"):
+            style.setdefault("text_fill", font.get("fill") or font.get("color"))
+    elif isinstance(font, str):
+        style.setdefault("font_family", font)
+    fills = style.get("stage_fills") or style.get("fills") or style.get("colors") or style.get("palette")
+    if isinstance(fills, dict):
+        style["stage_fills"] = fills
+    if style.get("stroke_color") and not style.get("stroke"):
+        style["stroke"] = style["stroke_color"]
+    if style.get("font_family") is None and style.get("fontFamily"):
+        style["font_family"] = style["fontFamily"]
+    return style
+
+
+def normalize_asset_map(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("asset map must be a JSON object")
+    out = dict(raw)
+    stages_raw = raw.get("stages", raw.get("objects", raw.get("nodes", raw.get("assets"))))
+    stages = []
+    if isinstance(stages_raw, dict):
+        items = []
+        for key, value in stages_raw.items():
+            if isinstance(value, str):
+                items.append({"stage": key, "asset_id": value})
+            elif isinstance(value, dict):
+                items.append({"stage": key, **value})
+        stages_raw = items
+    if isinstance(stages_raw, list):
+        for item in stages_raw:
+            if not isinstance(item, dict):
+                continue
+            stage = item.get("stage") or item.get("id") or item.get("object") or item.get("name")
+            if not stage:
+                continue
+            stages.append({
+                "stage": str(stage),
+                "asset_id": item.get("asset_id") or item.get("asset") or item.get("icon") or item.get("symbol"),
+                "label": item.get("label") if item.get("label") is not None else item.get("text"),
+                "asset_file": item.get("asset_file") or item.get("file") or item.get("svg") or item.get("path"),
+                "count": item.get("count"),
+            })
+    out["stages"] = stages
+    return out
+
+
+def paint(el: ET.Element, fill: str | None, stroke: str | None, sw: str | None) -> None:
+    """Set presentation attributes and the matching declarations inside style=''."""
+    updates = {"fill": fill, "stroke": stroke, "stroke-width": sw}
+    for key, value in updates.items():
+        if value is not None:
+            el.set(key, str(value))
+    style = el.get("style")
+    if not style:
+        return
+    for key, value in updates.items():
+        if value is None:
+            continue
+        if re.search(rf"(?:^|;)\s*{re.escape(key)}\s*:", style):
+            style = re.sub(rf"({re.escape(key)}\s*:)\s*[^;]*", rf"\1{value}", style)
+        else:
+            style = style.rstrip().rstrip(";") + f";{key}:{value}"
+    el.set("style", style)
 
 
 def apply_style_to_svg(tree: ET.ElementTree, style: dict, asset_map: dict) -> dict:
@@ -77,12 +156,11 @@ def apply_style_to_svg(tree: ET.ElementTree, style: dict, asset_map: dict) -> di
         fill = fills.get(st)
         cx_vals, cy_vals = [], []
         for child in list(g):
+            if child.get("data-embedded-asset"):
+                continue
             tag = child.tag.split("}")[-1]
             if tag in ("rect", "circle", "ellipse", "path", "polygon"):
-                if fill:
-                    child.set("fill", fill)
-                child.set("stroke", stroke)
-                child.set("stroke-width", sw)
+                paint(child, fill, stroke, sw)
                 if tag == "rect" and style.get("node_rx") is not None:
                     child.set("rx", str(style["node_rx"]))
                     child.set("ry", str(style.get("node_ry", style["node_rx"])))
@@ -102,12 +180,14 @@ def apply_style_to_svg(tree: ET.ElementTree, style: dict, asset_map: dict) -> di
             elif tag == "text":
                 child.set("font-family", font)
                 child.set("font-size", fsize)
-                child.set("fill", tfill)
+                paint(child, tfill, None, None)
                 label = "".join(child.itertext()).strip()
                 if label:
                     report["labels"].append(label)
+                # Never replace a label that already carries scientific text.
                 if meta and meta.get("label") and not label:
                     child.text = meta["label"]
+                    report["labels"].append(meta["label"])
         if cx_vals:
             report["stage_centers"].append({
                 "stage": st,
@@ -117,14 +197,57 @@ def apply_style_to_svg(tree: ET.ElementTree, style: dict, asset_map: dict) -> di
     edge_stroke = style.get("edge_stroke", "#7f8c8d")
     edge_sw = str(style.get("edge_stroke_width", 1.5))
     for p in root.iter(q("path")):
+        if p.get("data-embedded-asset"):
+            continue
         pid = p.get("id") or ""
-        if pid.startswith("edge") or p.get("class") == "edge":
-            p.set("stroke", edge_stroke)
-            p.set("stroke-width", edge_sw)
+        if pid.startswith("edge") or p.get("class") == "edge" or p.get("data-role") == "edge":
+            paint(p, "none" if p.get("fill") in (None, "none") else p.get("fill"), edge_stroke, edge_sw)
+            if p.get("fill") is None:
+                p.set("fill", "none")
+    for line in list(root.iter(q("line"))) + list(root.iter(q("polyline"))):
+        lid = line.get("id") or ""
+        if lid.startswith("edge") or line.get("class") == "edge" or line.get("data-role") == "edge":
+            paint(line, None, edge_stroke, edge_sw)
+    # Series font rule applies to every text node, including labels that are
+    # not wrapped in a data-stage group. Text content is not edited here.
+    for text in root.iter(q("text")):
+        text.set("font-family", font)
+        text.set("font-size", fsize)
+        paint(text, tfill, None, None)
+        label = "".join(text.itertext()).strip()
+        if label and label not in report["labels"]:
+            report["labels"].append(label)
     for g in root.iter(q("g")):
         if g.get("id") == "nodes":
             g.set("font-family", font)
             g.set("font-size", fsize)
+    # Flat drawings have no data-stage groups. Address those shapes by id
+    # only when the grouped pass found nothing, so nodes are not counted twice.
+    if report["nodes"] == 0:
+        by_id = {s["stage"]: s for s in (asset_map.get("stages") or [])}
+        for el in root.iter():
+            eid = el.get("id")
+            if not eid or eid not in by_id:
+                continue
+            tag = _local(el.tag)
+            fill = fills.get(eid)
+            if tag in ("rect", "circle", "ellipse", "path", "polygon"):
+                paint(el, fill, stroke, sw)
+                meta = by_id[eid]
+                if meta.get("asset_id"):
+                    el.set("data-asset", meta["asset_id"])
+                    report["assets_set"].append({"stage": eid, "asset_id": meta["asset_id"]})
+                report["nodes"] += 1
+                try:
+                    if tag == "rect":
+                        cx = float(el.get("x", 0)) + float(el.get("width", 0)) / 2
+                        cy = float(el.get("y", 0)) + float(el.get("height", 0)) / 2
+                    else:
+                        cx = float(el.get("cx", 0))
+                        cy = float(el.get("cy", 0))
+                    report["stage_centers"].append({"stage": eid, "cx": cx, "cy": cy})
+                except ValueError:
+                    pass
     return report
 
 
@@ -218,6 +341,88 @@ def add_series_connectors(tree: ET.ElementTree, style: dict, orientation: str) -
     return added
 
 
+def _rewrite_ns(el: ET.Element) -> ET.Element:
+    tag = _local(el.tag)
+    clone = ET.Element(q(tag) if tag != "svg" else q("g"))
+    for key, value in el.attrib.items():
+        if key in ("xmlns", "width", "height"):
+            continue
+        clone.set(key, value)
+    clone.text = el.text
+    clone.tail = None
+    for child in list(el):
+        clone.append(_rewrite_ns(child))
+    return clone
+
+
+def embed_asset_files(tree: ET.ElementTree, asset_map: dict, base: Path) -> list[str]:
+    """Inline an SVG asset into the matching node when the case gives a file path.
+
+    A missing file is reported and not replaced with a drawn substitute.
+    """
+    notes = []
+    root = tree.getroot()
+    for stage in asset_map.get("stages") or []:
+        rel = stage.get("asset_file")
+        asset_id = stage.get("asset_id")
+        if not rel or not asset_id:
+            continue
+        path = Path(rel)
+        if not path.is_file():
+            path = base / rel
+        if not path.is_file():
+            notes.append(f"asset file not found for {stage.get('stage')}: {rel}")
+            continue
+        if path.suffix.lower() != ".svg":
+            notes.append(f"asset file for {stage.get('stage')} is not SVG; not inlined: {path.name}")
+            continue
+        boxes = [b for b in node_boxes(root) if b["stage"] == stage.get("stage")]
+        if not boxes:
+            notes.append(f"no node box for stage {stage.get('stage')}; asset not inlined")
+            continue
+        try:
+            asset_root = ET.parse(path).getroot()
+        except ET.ParseError as exc:
+            notes.append(f"asset SVG parse failed for {rel}: {exc}")
+            continue
+        vb = asset_root.get("viewBox")
+        if vb:
+            try:
+                x, y, w, h = (float(part) for part in vb.replace(",", " ").split()[:4])
+            except ValueError:
+                x, y, w, h = 0.0, 0.0, 24.0, 24.0
+        else:
+            x, y, w, h = 0.0, 0.0, 24.0, 24.0
+        if w <= 0 or h <= 0:
+            notes.append(f"asset {rel} has no usable size")
+            continue
+        for box in boxes:
+            host = None
+            for group in root.iter(q("g")):
+                if stage_of(group) == stage.get("stage"):
+                    host = group
+                    break
+            if host is None:
+                notes.append(f"no group to hold asset {asset_id}")
+                continue
+            if any(child.get("data-embedded-asset") == str(asset_id) for child in list(host)):
+                continue
+            bw = box["x1"] - box["x0"]
+            bh = box["y1"] - box["y0"]
+            target = max(1.0, min(bw, bh) * 0.42)
+            scale = target / max(w, h)
+            tx = box["x0"] + 3 - x * scale
+            ty = box["y0"] + (bh - h * scale) / 2 - y * scale
+            holder = ET.Element(q("g"))
+            holder.set("data-embedded-asset", str(asset_id))
+            holder.set("transform", f"translate({tx:.2f},{ty:.2f}) scale({scale:.4f})")
+            for child in list(asset_root):
+                holder.append(_rewrite_ns(child))
+            host.append(holder)
+            notes.append(f"inlined {path.name} into stage {stage.get('stage')}")
+    return notes
+
+
 def rewrite_shape_to_rect(tree: ET.ElementTree, style: dict) -> None:
     if style.get("node_shape") not in ("rounded_rect", "rect"):
         return
@@ -233,7 +438,8 @@ def rewrite_shape_to_rect(tree: ET.ElementTree, style: dict) -> None:
             cx = float(child.get("cx", 0))
             cy = float(child.get("cy", 0))
             r = float(child.get("r", 28))
-            w = r * 2 + 20
+            # Keep the original circle's bounding box. Widening it overlaps neighbors.
+            w = r * 2
             h = r * 2
             rect = ET.Element(q("rect"))
             rect.set("x", str(cx - w / 2))
@@ -342,12 +548,162 @@ def rasterize_svg(svg_path: Path, png_path: Path) -> dict:
                     return {"ok": True, "tool": magick, "path": png_path.name, "attempts": attempts}
             except Exception as e:
                 attempts.append({"tool": magick, "error": str(e)})
+    primitive = rasterize_primitives(svg_path, png_path)
+    attempts.append({"tool": "matplotlib-primitives", **{k: primitive[k] for k in primitive if k != "ok"}})
+    if primitive.get("ok") and png_path.is_file() and png_path.stat().st_size > 0:
+        return {
+            "ok": True,
+            "tool": "matplotlib-primitives",
+            "path": png_path.name,
+            "attempts": attempts,
+            "skipped": primitive.get("skipped") or [],
+            "note": "PNG is a rasterization of the SVG shapes this script understands, not a full SVG renderer and not a fabricated preview.",
+        }
     if png_path.exists():
         try:
             png_path.unlink()
         except OSError:
             pass
     return {"ok": False, "tool": None, "path": None, "attempts": attempts}
+
+
+def rasterize_primitives(svg_path: Path, png_path: Path) -> dict:
+    """Draw rect/circle/ellipse/line/text and straight paths with matplotlib.
+
+    Curve commands are skipped and listed. The PNG is a real render of the
+    geometry that was parsed. It is not written when nothing was drawn.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Circle, FancyBboxPatch, Ellipse, Polygon as MplPolygon
+    except Exception as exc:
+        return {"ok": False, "error": f"matplotlib unavailable: {exc}", "skipped": []}
+    try:
+        root = ET.parse(svg_path).getroot()
+    except ET.ParseError as exc:
+        return {"ok": False, "error": str(exc), "skipped": []}
+    vb = root.get("viewBox")
+    if vb:
+        try:
+            minx, miny, vw, vh = (float(part) for part in vb.replace(",", " ").split()[:4])
+        except ValueError:
+            minx, miny, vw, vh = 0.0, 0.0, 640.0, 360.0
+    else:
+        minx, miny, vw, vh = 0.0, 0.0, 640.0, 360.0
+    if vw <= 0 or vh <= 0:
+        return {"ok": False, "error": "empty viewBox", "skipped": []}
+    fig, ax = plt.subplots(figsize=(max(vw, 1) / 96, max(vh, 1) / 96), dpi=96)
+    ax.set_xlim(minx, minx + vw)
+    ax.set_ylim(miny + vh, miny)  # SVG y grows downward
+    ax.set_aspect("equal")
+    ax.axis("off")
+    fig.patch.set_facecolor("white")
+    drawn = 0
+    skipped = []
+
+    def color(el: ET.Element, attr: str, default: str) -> str:
+        value = el.get(attr)
+        if not value and el.get("style"):
+            match = re.search(rf"{attr}\s*:\s*([^;]+)", el.get("style") or "")
+            if match:
+                value = match.group(1).strip()
+        if not value or value == "none":
+            return default
+        return value
+
+    for el in root.iter():
+        tag = _local(el.tag)
+        try:
+            if tag == "rect":
+                x = float(el.get("x", 0)); y = float(el.get("y", 0))
+                w = float(el.get("width", 0)); h = float(el.get("height", 0))
+                if w <= 0 or h <= 0:
+                    continue
+                patch = FancyBboxPatch(
+                    (x, y), w, h,
+                    boxstyle=f"round,pad=0,rounding_size={float(el.get('rx') or 0)}",
+                    facecolor=color(el, "fill", "#cccccc"),
+                    edgecolor=color(el, "stroke", "#333333"),
+                    linewidth=float(el.get("stroke-width") or 1),
+                )
+                ax.add_patch(patch)
+                drawn += 1
+            elif tag == "circle":
+                patch = Circle(
+                    (float(el.get("cx", 0)), float(el.get("cy", 0))),
+                    float(el.get("r", 1)),
+                    facecolor=color(el, "fill", "#cccccc"),
+                    edgecolor=color(el, "stroke", "#333333"),
+                    linewidth=float(el.get("stroke-width") or 1),
+                )
+                ax.add_patch(patch)
+                drawn += 1
+            elif tag == "ellipse":
+                patch = Ellipse(
+                    (float(el.get("cx", 0)), float(el.get("cy", 0))),
+                    float(el.get("rx", 1)) * 2,
+                    float(el.get("ry", 1)) * 2,
+                    facecolor=color(el, "fill", "#cccccc"),
+                    edgecolor=color(el, "stroke", "#333333"),
+                )
+                ax.add_patch(patch)
+                drawn += 1
+            elif tag == "line":
+                ax.plot(
+                    [float(el.get("x1", 0)), float(el.get("x2", 0))],
+                    [float(el.get("y1", 0)), float(el.get("y2", 0))],
+                    color=color(el, "stroke", "#333333"),
+                    linewidth=float(el.get("stroke-width") or 1),
+                )
+                drawn += 1
+            elif tag == "text":
+                content = "".join(el.itertext()).strip()
+                if not content:
+                    continue
+                ax.text(
+                    float(el.get("x", 0)),
+                    float(el.get("y", 0)),
+                    content,
+                    color=color(el, "fill", "#111111"),
+                    fontsize=float(el.get("font-size") or 12),
+                    fontfamily="DejaVu Sans",
+                    va="center",
+                )
+                drawn += 1
+            elif tag == "path":
+                d = el.get("d") or ""
+                if re.search(r"[CcQqAa]", d):
+                    skipped.append("path-with-curve")
+                    continue
+                nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", d)]
+                if len(nums) >= 4 and len(nums) % 2 == 0:
+                    xs = nums[0::2]
+                    ys = nums[1::2]
+                    ax.plot(xs, ys, color=color(el, "stroke", "#333333"), linewidth=float(el.get("stroke-width") or 1))
+                    drawn += 1
+                elif d.strip():
+                    skipped.append("path")
+            elif tag in ("polygon", "polyline"):
+                points = el.get("points") or ""
+                nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", points)]
+                if len(nums) >= 4:
+                    ax.add_patch(MplPolygon(
+                        list(zip(nums[0::2], nums[1::2])),
+                        closed=(tag == "polygon"),
+                        facecolor=color(el, "fill", "none"),
+                        edgecolor=color(el, "stroke", "#333333"),
+                    ))
+                    drawn += 1
+        except Exception as exc:
+            skipped.append(f"{tag}:{exc.__class__.__name__}")
+    if drawn == 0:
+        plt.close(fig)
+        return {"ok": False, "error": "no supported shapes", "skipped": skipped}
+    fig.savefig(png_path)
+    plt.close(fig)
+    return {"ok": png_path.is_file() and png_path.stat().st_size > 0, "drawn": drawn, "skipped": skipped}
 
 
 def is_svg_path(path: Path) -> bool:
@@ -410,8 +766,33 @@ def main() -> int:
         if not asset_path.is_file():
             cands = list(input_dir.rglob("asset_map.json"))
             asset_path = cands[0] if cands else asset_path
-        style = load_json(style_path)
-        asset_map = load_json(asset_path)
+        inline_style = case.get("style") if isinstance(case.get("style"), dict) else None
+        if inline_style is None and isinstance(case.get("style_config"), dict):
+            inline_style = case.get("style_config")
+        inline_assets = None
+        for key in ("asset_map", "assets"):
+            if isinstance(case.get(key), dict):
+                inline_assets = case.get(key)
+                break
+        if style_path.is_file():
+            style = normalize_style(load_json(style_path))
+        elif inline_style is not None:
+            style = normalize_style(inline_style)
+        else:
+            raise FileNotFoundError(
+                "style_config.json was not found and case.json has no style object. "
+                "Transcribe only colors, fonts and strokes that the case states into style_config.json and rerun. "
+                "Do not invent a palette."
+            )
+        if asset_path.is_file():
+            asset_map = normalize_asset_map(load_json(asset_path))
+        elif inline_assets is not None:
+            asset_map = normalize_asset_map(inline_assets)
+        else:
+            raise FileNotFoundError(
+                "asset_map.json was not found and case.json has no asset map. "
+                "Transcribe only stated asset ids into asset_map.json and rerun. Do not invent icons."
+            )
 
         figures = case.get("figures") or []
         if not figures:
@@ -500,6 +881,9 @@ def main() -> int:
             except ET.ParseError:
                 sibling_edge_flags.append(False)
         series_has_connectors = bool(sibling_edge_flags) and all(sibling_edge_flags)
+        # Adding a connector implies a scientific relationship. Do it only when
+        # the case explicitly asks. Sibling arrows are not permission to invent one.
+        allow_new_connectors = bool(case.get("add_missing_connectors") or asset_map.get("add_missing_connectors"))
         orientation = preserve.get("layout_orientation") or asset_map.get("layout_orientation") or "left-to-right"
         for r in resolved:
             fig = r["fig"]
@@ -516,8 +900,9 @@ def main() -> int:
             tree = ET.parse(src)
             rewrite_shape_to_rect(tree, style)
             report = apply_style_to_svg(tree, style, asset_map)
+            report["asset_embed"] = embed_asset_files(tree, asset_map, base)
             added_edges = 0
-            if series_has_connectors and (fig.get("role") or "") == "replace":
+            if allow_new_connectors and series_has_connectors and (fig.get("role") or "") == "replace":
                 added_edges = add_series_connectors(tree, style, str(orientation))
             report["connectors_added"] = added_edges
             errs = verify_preserve(report, preserve, asset_map)
