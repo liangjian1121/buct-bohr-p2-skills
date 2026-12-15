@@ -7,6 +7,7 @@ retain cleaning rules, code/env, deterministic seed note; SQLite supported.
 import argparse
 import csv
 import json
+import re
 import math
 import platform
 import sqlite3
@@ -309,18 +310,42 @@ def run(inp, out):
             raise FileNotFoundError(f"No CSV/TSV/SQLite table found in {inp}")
         cols, raw, meta = read_table(path)
         tokens = MISSING | {str(t).strip().lower() for t in case.get("missing_tokens") or []}
+        # Prefer explicit case fields; also accept names mentioned in task.md.
+        task_text = ""
+        for tp in (inp / "task.md", inp / "Task.md"):
+            if tp.is_file():
+                try:
+                    task_text = tp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    task_text = ""
+                break
         value = case.get("value_col") or case.get("value_column")
         group = case.get("group_col") or case.get("group_column")
         if value not in cols:
+            for c in cols:
+                if re.search(r"\b" + re.escape(c) + r"\b", task_text) and sum(
+                    num(r.get(c), tokens) is not None for r in raw
+                ) > len(raw) / 2:
+                    value = c
+                    break
+        if value not in cols:
             value = max(cols, key=lambda c: sum(num(r.get(c), tokens) is not None for r in raw))
+        if group not in cols:
+            # task.md named column with few unique values (allows numeric Class labels)
+            for c in cols:
+                if c == value:
+                    continue
+                nunique = len({str(r.get(c)).strip() for r in raw if str(r.get(c)).strip() != ""})
+                if 2 <= nunique <= 12 and re.search(r"\b" + re.escape(c) + r"\b", task_text):
+                    group = c
+                    break
         if group not in cols:
             group = next(
                 (
                     c
                     for c in cols
                     if c != value
-                    and 2 <= len({str(r.get(c)).strip() for r in raw}) <= 12
-                    and sum(num(r.get(c), tokens) is not None for r in raw) < len(raw) / 2
+                    and 2 <= len({str(r.get(c)).strip() for r in raw if str(r.get(c)).strip() != ""}) <= 12
                 ),
                 None,
             )
