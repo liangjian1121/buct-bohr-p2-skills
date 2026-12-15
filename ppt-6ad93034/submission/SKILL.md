@@ -1,30 +1,41 @@
 ---
 name: academic-ppt-generate-edit
 description: >
-  从科研材料生成学术 PPT，或在已有 starting_deck.pptx 上按大纲编辑页标题/正文/备注，
-  保留证据映射、变更日志与 PDF/PNG 预览。在需要新建汇报稿或迭代改稿时使用。
+  从论文新建学术 PPT，或在 starting_deck.pptx 上按原文改标题、正文和备注。
+  保留页级证据、逐页 diff、回退文本和 PDF/PNG。在需要新建汇报稿或迭代改稿时使用。
 ---
 
 # 学术 PPT 生成与编辑
 
-本 Skill 只做一件事：**有起始稿就编辑，没有就生成；留下证据映射和变更记录**。
+有起始稿就改那一份，没有就新建。两种模式都留下证据、变更记录和预览。
 
-不要忽略 `starting_deck.pptx`。不要编造数字。缺 `python-pptx` 就诚实失败。
+不要忽略 `starting_deck.pptx`。不要编造数字。不要把段落贴进文本框。改文字时保留已有图片。
 
-## 适用与不适用
+模板母版的批量套用是另一题。这里若同时有起始稿和模板，编辑起始稿，并写明模板没有覆盖它。
 
-适用：论文 + outline；或已有草稿 pptx 需按 outline 改写；需要备注与预览。
+## 先读
 
-不适用：模板母版深度定制（见模板适配题）；科研绘图；无材料时凭空写结论。
+1. `/input/case.json`、`/input/task.md`。看 `mode`、受众、语言、页数上限、`starting_deck`。
+2. 论文原文，以及已有 pptx 里现在的标题和正文。
+3. `mode` 为 `generate` / `gen` / `create` / `new` 时，即使目录里有起始稿也新建。
 
-## 路径
+## 再写大纲
 
-| 路径 | 用途 |
-|------|------|
-| `/input/case.json` | `paper_path` / `outline_path` / `starting_deck` / `template_path` |
-| `/app/output/` | `presentation.pptx`、`evidence_map.json`、`change_log.json`、`render_record.json`、`preview/`、`result.json` |
+把改完的页写到 `/app/work/outline.json`。每一页除主张、要点、`evidence.quote`、备注外，可以有：
 
-## 必须执行的命令
+- `edit_reason`：这一页为什么改
+- `image`：案例里的原图。位图只引用，不按图重绘数据
+- `table`：`headers` 和 `rows`，单元格必须来自论文表格
+
+受众只改变密度，不改数字：
+
+- 导师：每页最多 3 条，带数字的要点在前
+- 评审：保留限制页（原文有限制时）
+- 同行：保留术语和图号
+
+要求中文或英文、而论文是另一种语言时，由你写大纲来换语言，数字和符号照抄。脚本不会自行翻译。写进大纲的数字若论文里没有，整份大纲会被丢弃。
+
+## 必跑
 
 ```bash
 SKILL_ROOT=/app/submission
@@ -36,18 +47,18 @@ python "$SKILL_ROOT/scripts/build_deck.py" \
   --output-dir /app/output
 ```
 
-## 硬规则
+## 输出
 
-1. 若存在 `starting_deck.pptx`（或 case 字段指向的草稿）→ **编辑模式**：按大纲顺序改标题/正文/备注，追加不足页，写 `change_log.json`。
-2. 否则 → **生成模式**：可用 `template.pptx` 的版式；否则默认版式。
-3. 每页保留 role / claim / evidence；无 outline 时从论文改写为可讲短主张（不粘贴段落/表格语法）；数字来自材料，不取整编造。
-4. 尽早写含 `case_id` 的 `result.json`；保留 `output_contract` 字段。
-5. 预览靠 LibreOffice；失败则 partial + 说明。
+- `presentation.pptx`
+- `evidence_map.json`、`page_diff.json`（改前/改后）、`change_log.json`
+- `rollback_text.json`：编辑前各页文字。二进制副本在工作目录的 `rollback_starting.pptx`
+- `render_record.json`、`preview/presentation.pdf`、`preview/slide-*.png`
+- `result.json`：`case_id`、`mode`（`edit` 或 `generate`）、`status`
 
-## 依赖
+编辑时：按大纲顺序改已有页，大纲更长就追加，草稿占位页（DRAFT、TODO、lorem、占位）若多出来就删除并记录。不是占位、且大纲没有覆盖的页留着，并记为 `left_unchanged`。
 
-`python-pptx` 必需；LibreOffice 用于预览；可选 `pdftoppm` / `pdftotext`。
+新建时：Markdown 小表会画进双栏版式的右侧，单元格与论文一致。表太大或数字对不上就不画，只保留文字要点。
 
-## 最小示例
+## 失败时
 
-见 `examples/README.md`（本地合成，非正式案例）。
+没有 `python-pptx` 则 `failed`。没有论文也没有大纲则 `failed`。预览工具缺失则 pptx 仍在，`status=partial`。不要伪造 diff 或上一版。

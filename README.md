@@ -6,9 +6,9 @@ This repository holds Skills submitted to 玻尔高校挑战赛·北京化工大
 
 竞赛主页 / contest page: https://play.bohrium.com/station/buct/p2
 
-每个目录对应一次实际提交的 Skill 源码，内容按提交时的样子收录，未改写。
+每个目录对应一次 Skill 源码。`ppt-c7b80f0d`、`ppt-6ad93034`、`ppt-710fbc72` 在收录后的官方分数之外又改过一版；其余目录仍按提交时收录。
 
-Each folder is the Skill source tree that was actually submitted. The files are kept as submitted and have not been rewritten.
+Each folder is a Skill source tree. `ppt-c7b80f0d`, `ppt-6ad93034`, and `ppt-710fbc72` were revised after the scores recorded for the submitted versions. The other folders remain as submitted.
 
 目录 / directories:
 

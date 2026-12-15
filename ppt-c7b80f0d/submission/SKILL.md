@@ -1,32 +1,39 @@
 ---
 name: paper-to-academic-ppt
 description: >
-  把论文或研究材料转成可编辑学术 PPT：按主张组织页序、保留页级证据映射、写讲解备注，
-  并导出 PDF/PNG 预览。在需要论文转汇报稿、数字与图号必须可回溯到原文时使用。
+  把论文或研究材料转成可编辑学术 PPT：抽出问题、方法、结果和限制，写成页级主张，
+  保留可回溯引文和讲解备注，并导出 PDF/PNG。在论文转汇报、数字和图号必须来自原文时使用。
 ---
 
-# 论文转学术 PPT（主张页 + 证据映射）
+# 论文转学术 PPT
 
-本 Skill 只做一件事：**把论文主线改写成可讲的页级主张，并生成可编辑 pptx + 证据映射 + 渲染记录**。
+把当前案例的论文改写成可讲的页，并交出可编辑 pptx、页级证据、讲解备注和预览。
 
-不要把段落整段贴进幻灯片。不要编造论文里没有的数字。缺库就诚实失败。
+不要把段落贴进文本框。不要编造论文里没有的数字、单位、图号或结论。不要套用示例论文。示意图不要当成实测数据。
 
-## 适用与不适用
+若案例带了 `template.pptx`，用它的版式。没有模板就用默认版式，并在 `uncertainty` 里写明，不要谎称已经套用了单位模板。本技能不改已有草稿的母版，那是另一题。
 
-适用：有论文文本（md/txt/pdf 可抽文本）或提供 `outline.json`；需要可编辑 pptx、页级证据、备注、预览。
+## 先读
 
-不适用：科研绘图美化、论文润色、精读综述；在无论文文本时硬编结论。
+1. `/input/case.json` 和 `/input/task.md`（若有）。
+2. 论文原文：`paper_path`，或 `/input` 里的 pdf、md、txt、docx。读文件内容，不要按文件名猜学科。
+3. 旁边的 png/jpg 只作为原图插入。没有对应文件就只写图号，不画曲线。
+4. 案例若已经给了带 `slides` 的大纲，用它的主张，只把过长段落收成短语，不改其中的数字。
 
-## 路径
+## 再写大纲
 
-| 路径 | 用途 |
-|------|------|
-| `/input/case.json`、`/input/task.md` | 先读；`paper_path` / `outline_path` / `template_path` |
-| `/app/submission/` 或 `/skills/weekly-skill/` | Skill 根 |
-| `/app/work/` | 中间文件 |
-| `/app/output/` | `presentation.pptx`、`evidence_map.json`、`render_record.json`、`preview/`、`result.json` |
+案例没有大纲时，先把 `/app/work/outline.json` 写好，再跑下面的命令。每一页：
 
-## 必须执行的命令
+- `role`：`title`、`problem`、`methods`、`result`、`discussion`、`scheme`、`limits`、`conclusion`
+- `claim`：一句可讲的短语
+- `bullets`：最多 4 条短语
+- `evidence`：`source`、`locator`、`quote`。`quote` 必须是论文里的原句
+- `notes`：过渡、强调、被追问时打开哪一处。不要把本页主张再抄一遍
+- `image`：可选，指向案例里的原图文件
+
+页上的数字必须能在论文或 `quote` 里找到。对不上时，脚本会丢弃这份大纲，改从原文抽取。不要为了过检查去编一个数字。
+
+## 必跑
 
 ```bash
 SKILL_ROOT=/app/submission
@@ -38,24 +45,28 @@ python "$SKILL_ROOT/scripts/build_deck.py" \
   --output-dir /app/output
 ```
 
-脚本一开始就写 `result.json`（含 `case_id`）。失败也更新状态。写完 `result.json` 后退出码 0。
+没有大纲时脚本仍会从论文抽页。抽取出的主张弱于你读过原文后写的大纲，但不会套用固定样例稿。
 
-## 硬规则
+## 输出
 
-1. 优先使用案例提供的 `outline.json`（每页 claim / bullets / evidence / notes）；没有则从论文各节**改写**为页级可讲短主张与短要点（数字/单位/对比对象必须来自原文；禁止整段粘贴、半截截断与 Markdown 表格语法上屏），**不编数字**。
-2. 页面主张是改写后的短语，不是整段摘要粘贴；备注补充过渡与限制，不重复正文。
-3. 每页写入 `evidence_map.json`：source / locator / quote。
-4. 依赖 `python-pptx` 写 pptx；用 LibreOffice `soffice` 导出 PDF，`pdftoppm` 出 PNG。缺库则 `status=failed/partial` 并说明。
-5. 若 `case.json` 有 `output_contract`，原字段全部保留。
-6. 提交包不放 pptx/pdf/png；这些只作为运行产物。
+`/app/output/result.json` 一开始就写，含 `case_id` 和 `output_contract` 里的键。结束时还有：
 
-## 依赖
+- `presentation.pptx`
+- `evidence_map.json`：每页主张、引文、locator。`record_kind` 表示这是本次从原文得到的记录，不是主办方白板
+- `outline_used.json`、`change_log.json`、`render_record.json`
+- `preview/presentation.pdf` 和 `preview/slide-*.png`
 
-- 必需：`python-pptx`（写 pptx）
-- 预览：LibreOffice（`soffice`/`libreoffice`），可选 `pdftoppm`
-- PDF 文本：可选 `pdftotext`
-- 环境声明见题面 `environment/resources.yaml`（含 office-renderer / pdf-text-tool）
+`status` 为 `ok`、`partial` 或 `failed`。读不出文字、预览工具缺失、或页上数字对不上原文时，写进 `uncertainty`。不要补造预览或科学数据。
 
-## 最小示例（示意，非正式案例）
+## 失败时怎么处理
 
-见 `examples/README.md`。本地合成样例非正式案例。
+- 没有 `python-pptx`：`failed`，不写假 pptx。
+- 扫描件或加密 PDF：不 OCR，状态写明抽不出文字。
+- 没有 LibreOffice：pptx 仍保存，`partial`，说明没有 PDF/PNG。
+- 页数上限来自 case 或 task 里的“不超过 N 页”。放不下的主张写进 `uncertainty`，不加页。
+
+## 不要
+
+- 不要把 `examples/` 当成正式案例。
+- 不要预置某一篇论文的整套页稿。
+- 不要在备注里写这篇论文没有出现的材料或器件。
