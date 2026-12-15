@@ -7,6 +7,7 @@ retain cleaning rules, code/env, deterministic seed note; SQLite supported.
 import argparse
 import csv
 import json
+import re
 import math
 import platform
 import sqlite3
@@ -39,32 +40,103 @@ def num(x, tokens):
         return None
 
 
-def read_table(path):
-    if path.suffix.lower() in (".sqlite", ".db"):
+def _is_meta_table_name(name: str) -> bool:
+    low = (name or "").casefold()
+    return any(tok in low for tok in ("dict", "meta", "schema", "qc", "workorder", "readme", "dictionary"))
+
+
+def _choose_sqlite_table(con, task_text: str = "", case: dict | None = None):
+    """Skip dictionary/meta tables; prefer named or largest data table."""
+    case = case or {}
+    tables = con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    if not tables:
+        raise RuntimeError("sqlite has no user tables")
+    described = []
+    for (name,) in tables:
+        try:
+            n = con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+        except Exception:
+            n = 0
+        described.append({"name": name, "n_rows": int(n or 0)})
+    wanted = str(case.get("table") or case.get("table_name") or "").strip()
+    low = (task_text or "").lower()
+    for item in described:
+        if wanted and item["name"] == wanted:
+            return item["name"], "named in case.table"
+        if item["name"].lower() in low and not _is_meta_table_name(item["name"]):
+            return item["name"], "named in task.md"
+    usable = [d for d in described if not _is_meta_table_name(d["name"])]
+    pool = usable or described
+    best = max(pool, key=lambda d: d["n_rows"])
+    return best["name"], "largest non-metadata table"
+
+
+def read_table(path, task_text: str = "", case: dict | None = None):
+    case = case or {}
+    if path.suffix.lower() in (".sqlite", ".db", ".sqlite3"):
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        t = con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()[0][0]
-        cur = con.execute(f'SELECT * FROM "{t}"')
-        cols = [d[0] for d in cur.description]
-        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-        con.close()
-        return cols, rows, {"source_type": "sqlite", "table": t}
+        try:
+            t, why = _choose_sqlite_table(con, task_text=task_text, case=case)
+            cur = con.execute(f'SELECT * FROM "{t}"')
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            return cols, rows, {"source_type": "sqlite", "table": t, "table_choice": why}
+        finally:
+            con.close()
     with path.open(encoding="utf-8-sig", newline="") as f:
         rd = csv.DictReader(f, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
         return list(rd.fieldnames or []), list(rd), {"source_type": "delimited"}
 
 
-def find_data(inp, case):
-    for k in ("data_path", "dataset", "table"):
+def _is_meta_file_name(name: str) -> bool:
+    low = (name or "").casefold()
+    return any(tok in low for tok in ("dict", "meta", "schema", "qc", "workorder", "readme", "dictionary"))
+
+
+def find_data(inp, case, task_text: str = ""):
+    for k in ("data_path", "dataset", "table", "csv_path", "sqlite_path"):
         if case.get(k):
             p = Path(str(case[k]))
             p = p if p.is_absolute() else inp / p
             if p.is_file():
                 return p
-    for pat in ("*.csv", "*.tsv", "*.sqlite", "*.db"):
-        hits = sorted(inp.glob(pat)) + sorted(inp.glob("**/" + pat))
-        if hits:
-            return hits[0]
-    return None
+    inputs = case.get("inputs") if isinstance(case.get("inputs"), dict) else {}
+    for k in ("data", "table", "file", "csv", "sqlite"):
+        if isinstance(inputs.get(k), str):
+            p = Path(inputs[k])
+            p = p if p.is_absolute() else inp / p
+            if p.is_file():
+                return p
+    skip = {"case.json", "task.md", "task.txt", "prompt.md"}
+    files = []
+    for pat in ("*.csv", "*.tsv", "*.sqlite", "*.db", "*.sqlite3"):
+        for p in list(inp.glob(pat)) + list(inp.glob("**/" + pat)):
+            if p.is_file() and p.name not in skip and not _is_meta_file_name(p.name):
+                files.append(p)
+    # Prefer a file named in task.md
+    low = (task_text or "").lower()
+    mentioned = [p for p in files if p.name.lower() in low or p.stem.lower() in low]
+    if len(mentioned) == 1:
+        return mentioned[0]
+    if not files:
+        return None
+    # Prefer larger non-meta file; if task mentions sqlite, prefer sqlite
+    def score(p: Path):
+        prefer = 0
+        ext = p.suffix.lower()
+        if ext in {".sqlite", ".db", ".sqlite3"} and any(tok in low for tok in ("sqlite", "数据库", "database")):
+            prefer -= 5
+        if ext in {".csv", ".tsv"}:
+            prefer -= 1
+        try:
+            size = -p.stat().st_size
+        except OSError:
+            size = 0
+        return (prefer, size, str(p))
+    return sorted(files, key=score)[0]
+
 
 
 def tcrit(df):
@@ -304,23 +376,52 @@ def run(inp, out):
     try:
         if case_err:
             raise ValueError(case_err)
-        path = find_data(inp, case)
+        task_text = ""
+        for tp in (inp / "task.md", inp / "Task.md", inp / "task.txt"):
+            if tp.exists():
+                task_text = tp.read_text(encoding="utf-8", errors="replace")
+                break
+        path = find_data(inp, case, task_text=task_text)
         if path is None:
             raise FileNotFoundError(f"No CSV/TSV/SQLite table found in {inp}")
-        cols, raw, meta = read_table(path)
+        cols, raw, meta = read_table(path, task_text=task_text, case=case)
         tokens = MISSING | {str(t).strip().lower() for t in case.get("missing_tokens") or []}
+        # Prefer explicit case fields; also accept names mentioned in task.md.
+        task_text = ""
+        for tp in (inp / "task.md", inp / "Task.md"):
+            if tp.is_file():
+                try:
+                    task_text = tp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    task_text = ""
+                break
         value = case.get("value_col") or case.get("value_column")
         group = case.get("group_col") or case.get("group_column")
         if value not in cols:
+            for c in cols:
+                if re.search(r"\b" + re.escape(c) + r"\b", task_text) and sum(
+                    num(r.get(c), tokens) is not None for r in raw
+                ) > len(raw) / 2:
+                    value = c
+                    break
+        if value not in cols:
             value = max(cols, key=lambda c: sum(num(r.get(c), tokens) is not None for r in raw))
+        if group not in cols:
+            # task.md named column with few unique values (allows numeric Class labels)
+            for c in cols:
+                if c == value:
+                    continue
+                nunique = len({str(r.get(c)).strip() for r in raw if str(r.get(c)).strip() != ""})
+                if 2 <= nunique <= 12 and re.search(r"\b" + re.escape(c) + r"\b", task_text):
+                    group = c
+                    break
         if group not in cols:
             group = next(
                 (
                     c
                     for c in cols
                     if c != value
-                    and 2 <= len({str(r.get(c)).strip() for r in raw}) <= 12
-                    and sum(num(r.get(c), tokens) is not None for r in raw) < len(raw) / 2
+                    and 2 <= len({str(r.get(c)).strip() for r in raw if str(r.get(c)).strip() != ""}) <= 12
                 ),
                 None,
             )

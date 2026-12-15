@@ -1,70 +1,101 @@
 ---
 name: series-figure-style-unify
 description: >
-  对系列科研插图做素材复用与风格统一：优先用脚本改可编辑 SVG 的配色、描边、字体与 data-asset；
-  校验节点数、科学标签与布局方向；在环境有转换工具时生成 PNG 预览；
-  产出统一后的图稿、可复用 style_config.json 与 asset_map.json，以及 result.json。
-  输入为位图时写出 image_gen_brief.json 供 Agent 调生图模型，脚本本身不伪造图片。
+  统一系列科研图的素材映射与视觉风格（对象画法、图标、配色、字体）。
+  优先改可编辑 SVG；需要 PNG 预览时尽量本地栅格化。
+  纯位图或案例要求生图时，写出 image_gen_brief.json、IMAGE_GEN_PROMPT.txt 与 series_check.json，
+  指导 AI 调用生图模型生成真实图稿，再用 finalize_series_check.py 按实际产物核对。
+  不伪造图片，不发明科学内容或配色。产出统一图稿、可复用配置与 result.json。
 ---
 
 # 系列图的素材与风格统一
 
 ## 硬约束
 
-1. 不创造科学内容；标签、布局方向、节点数量以案例为准。
-2. 指定对象必须用案例给出的素材（asset_map），数量要一致。
-3. 交付实际图稿 + 可复用配置，不要只给建议。
-4. 尽早写 `/app/output/result.json`（含 `case_id`）；失败也更新状态。
-5. **不得伪造位图**：没有真正跑过生图/转换工具时，不要声称已生成 PNG 或位图图稿。
+1. **保留科学内容**：标签原文、节点数、布局方向不得改写、删减或反转。
+2. **只用给定素材与样式**：颜色/字体/描边只来自 `style_config`；图标只来自 `asset_map` 的 asset_id。禁止发明新配色或图标。
+3. **禁止发明科学关系**：不得擅自加连接线/箭头，除非 case 明确允许（如 `add_missing_connectors`）。
+4. **生图未完成不算交卷**：`status=needs_image_gen` 只是交接态。平台要的是实际统一后的图稿 + 可复用配置 + `result.json`。
+5. **不伪造图片**：脚本与 Agent 都不得用空白/占位像素冒充统一结果。
+6. 尽早写 `result.json`（含 `case_id`）。
 
 ## 路径
 
 | 路径 | 用途 |
 |------|------|
-| `/input/case.json`、`/input/task.md` | 先读：图列表、style、asset_map、preserve、output_contract |
-| `/app/submission/` 或 `/skills/weekly-skill/` | Skill 根 |
-| `/app/work/` | 中间文件 |
-| `/app/output/` | 统一后图稿、style_config.json、asset_map.json、可选 PNG、result.json |
+| `/input/case.json` | figures、style/asset 路径或内联、preserve、output_contract |
+| Skill 根 | `/app/submission` 或 `/skills/weekly-skill` |
+| `/app/output/` | 统一图稿、style_config.json、asset_map.json、result.json；位图分支另有 image_gen_brief.json、IMAGE_GEN_PROMPT.txt、series_check.json |
 
-## 分支 A（优先）：可编辑 SVG
-
-若输入图是 `.svg`（或案例允许的文本矢量），用脚本统一，不要先去生图。
+## 第一步：永远先跑脚本
 
 ```bash
 SKILL_ROOT=/app/submission
 [ -f "$SKILL_ROOT/scripts/unify_series.py" ] || SKILL_ROOT=/skills/weekly-skill
-python "$SKILL_ROOT/scripts/unify_series.py" \
+python3 "$SKILL_ROOT/scripts/unify_series.py" \
   --input-dir /input --work-dir /app/work --output-dir /app/output
 ```
 
-脚本会：
+看 `/app/output/result.json` 的 `status`：
 
-1. 按 `style_config` 统一 fill/stroke/font；按 `asset_map` 写回 `data-asset`。
-2. 必要时把圆形节点改成圆角矩形。
-3. 检查节点数、科学标签、**布局方向**（left-to-right 等按 stage 中心坐标）。
-4. 写出可复用 `style_config.json`、`asset_map.json` 与 `unify_audit.json`。
-5. **PNG 预览**：若 `output_contract.preview_png` / `preview_pngs` 要求，或 `preview_png_optional` 为真，则依次尝试 `rsvg-convert`、`inkscape`、`cairosvg`、ImageMagick；成功则写出同名 `.png`；全部失败且为硬性要求则 `status=error`，可选要求则只在 uncertainty 说明，**不伪造 PNG**。
+- `ok` / `error` 且已有统一 SVG → SVG 分支已结束；`error` 时不要靠发明节点或配色“修成 ok”。
+- `needs_image_gen` → **必须进入分支 B**，不能停。
 
-## 分支 B：位图 / 必须生图
+## 分支 A：可编辑 SVG（脚本完成）
 
-仅当输入不是可编辑矢量、或案例明确要求生图模型时：
+脚本会按 style/asset 改填充、描边、字体，尽量保留标签与节点；按 contract 尝试 PNG 预览；写出 `unify_audit.json`。
+新增或替换一张图时，复用已经写出的 `style_config.json` 和 `asset_map.json`，把新图加进 case 的 `figures` 后再跑同一条命令。不要另起一套颜色或图标。
 
-1. 先跑同一脚本：它会写出 `image_gen_brief.json`（含硬规则、标签、节点数、asset_map、style、prompt 模板）以及可复用配置；`status=needs_image_gen`。**脚本不会生成假图。**
-2. Agent 按 brief **对每一张图**单独调用生图模型；提示词必须逐字列入要保留的标签与节点数，禁止“美化时改名/删节点/改流向”。
-3. 生图结果写入 `/app/output/`，文件名满足 `output_contract`；更新 `result.json` 的 `unified_figures`。
-4. 若案例要求可编辑 SVG，生图后仍须给出 SVG（可描摹或按同一配置重绘），不能只交栅格建议。
-5. 把确认的素材对应关系写成 `asset_map.json`，把色板/字体/描边写成 `style_config.json`，后续增补图只引用这两份。
+## 分支 B：位图，或案例明确要求生图
+
+脚本在只有位图时写出三类交接文件，并把 `status` 设为 `needs_image_gen`，退出码 2。**这不是完成。**
+
+1. `image_gen_brief.json`：逐图 `required_labels` / `required_node_count` / `required_orientation` / `required_assets` / 目标 `output` 文件名、硬约束。
+2. `IMAGE_GEN_PROMPT.txt`：可直接喂给生图/改图模型的提示词与逐项要求。
+3. `series_check.json`：核对骨架（`measured_*` 先空，`pass=false`）。
+4. 同时写出可复用的 `style_config.json`、`asset_map.json`。
+
+接着对 brief 里的每一张图调用生图/改图模型：
+
+1. 提示词以 `IMAGE_GEN_PROMPT.txt` 为准；花括号/列表里的标签、节点数、方向、asset_id **只抄 brief，不改写**。
+2. 色板、字体、描边只用 `style_config.json` 已有值。
+3. 把生成的真实文件写到 `/app/output/`，文件名必须等于 brief 里该图的 `output`。
+4. 若案例要求可编辑 SVG，生图后仍要给出 SVG，不能只交栅格。
+5. 从**实际产物**读取标签与节点数（看图 / 读 SVG 文本），写成 measured JSON，例如：
+
+```json
+{
+  "figures": [
+    {
+      "id": "A",
+      "measured_labels": ["Adsorption", "Reaction", "Desorption"],
+      "measured_node_count": 3,
+      "measured_orientation": "left-to-right"
+    }
+  ]
+}
+```
+
+6. 跑收尾脚本（把 measured 存成文件或内联）：
+
+```bash
+SKILL_ROOT=/app/submission
+[ -f "$SKILL_ROOT/scripts/finalize_series_check.py" ] || SKILL_ROOT=/skills/weekly-skill
+python3 "$SKILL_ROOT/scripts/finalize_series_check.py" \
+  --output-dir /app/output \
+  --measured-json /app/output/measured_from_figures.json
+```
+
+7. 只有 `finalize` 后 `status=ok` 且文件真实存在，才算完成。模型没有画出文件时，保持 `needs_image_gen`，**不要编造文件名或 measured**。
 
 ## result.json
 
-- 合并 case 的 `output_contract` 字段；至少含 `case_id`、`status`。
-- 成功时写入统一图文件名列表、可选 `preview_pngs`、配置路径；读不到的字段放进 `uncertainty`，不要编造。
+尽早写出，至少含 `case_id` 和 `status`。成功时写入 `unified_figures`、可选 `preview_pngs`、`style_config`、`asset_map`。位图交接期写入 `image_gen_brief` / `image_gen_prompt` / `series_check`。`output_contract` 里没有实测结果的空字段留空，并列入 `uncertainty`。
 
 ## 限制
 
-- 官方字段名以运行时 case.json 为准；公开 wenyon 样例本机未下载到。
-- 脚本不处理嵌入位图的复杂 SVG 滤镜特效。
-- 生图分支无法像 SVG 脚本一样做确定性节点计数断言，必须按 brief 二次核对标签与节点数。
-- PNG 依赖运行环境是否有转换工具；没有工具就如实记录，不伪造预览。
-
-替换图若本身没有连接线，而同系列其余 SVG 都有连接线，脚本会按统一后的节点外框补上相邻节点之间的连接线。不补箭头，也不在系列参考图本身没有连接线时新增。
+- 官方字段名以运行时 case.json 为准。
+- 脚本不处理带复杂滤镜的嵌入位图 SVG。
+- 生图结果不能像 SVG 那样自动数节点，必须按 brief 再核对标签和节点数。
+- matplotlib 基本形状预览会跳过带曲线的 path，并在 audit 里写明。
+- 本 Skill **绝不**用占位图冒充统一结果。
