@@ -1,47 +1,57 @@
 ---
 name: stats-result-audit
 description: >
-  对科研表或 SQLite 做可复核的统计分析与结果解读：缺失不当 0、去重、按组标记 IQR 异常，
-  主分析排除已标记异常并另报含异常的敏感性结果；按正态性选检验，给出效应量与 t 分布置信区间；
-  保留 methods/环境/复现清单与图表建议。在需要比较组间差异、报告 p 值之外的效应与区间、或核对统计是否可复跑时使用。
+  Compute auditable descriptive statistics, tests, effect sizes, and confidence
+  intervals for a scientific table or SQLite database. Missing values are not
+  treated as zero. Outliers are flagged, and both the with-outlier and
+  without-outlier estimates are saved. Group tests run only when a grouping
+  column exists. Use for group comparisons, correlations, or a written
+  interpretation that must match the computed numbers.
 ---
 
 # 统计分析与结果解读
 
-一条命令完成清洗记录、描述统计、检验、效应量、置信区间和解释。缺失不当 0，异常不静默删除，数字可复算。
+一条命令完成读表、标记、描述统计、检验、效应量、置信区间和解释。正式数字以脚本输出为准，不要另算一套覆盖 `result.json`。
 
-## 调用
+## 先运行这一条命令
 
 ```bash
-SKILL_ROOT=/app/submission
-[ -f "$SKILL_ROOT/scripts/analyze.py" ] || SKILL_ROOT=/skills/weekly-skill
-python "$SKILL_ROOT/scripts/analyze.py" --input-dir /input --output-dir /app/output
+mkdir -p /app/work /app/output
+if [ -f /skills/weekly-skill/scripts/analyze.py ]; then
+  python /skills/weekly-skill/scripts/analyze.py --input-dir /input --output-dir /app/output --work-dir /app/work
+elif [ -f /app/submission/scripts/analyze.py ]; then
+  python /app/submission/scripts/analyze.py --input-dir /input --output-dir /app/output --work-dir /app/work
+else
+  echo "analyze.py missing" > /app/output/run_log.txt
+fi
 ```
 
-1. 先读 `/input/case.json` 和 `/input/task.md`。脚本从 `case.json` 的 `data_path` 找 CSV/TSV/SQLite；没有就找 `/input` 下的表。`value_col`、`group_col`、`primary_key`、`missing_tokens` 以案例为准，缺失时才用简单启发式。
-2. 脚本启动后立刻写 `/app/output/result.json`（含 `case_id` 和 `output_contract` 字段）。失败时也写 `status=error` 和原因，退出码 0。
-3. 不要修改 `/input`。
+脚本读取 `/input/case.json` 和 `/input/task.md`，并在 `/input` 下寻找 CSV、TSV 或 SQLite。不要修改 `/input`。失败时仍写 `result.json`，退出码为 0。
 
-## 处理规则
+## 脚本如何选列和检验
 
-1. 缺失标记（空、NA、ND、-999 等）从数值统计中排除，**不填 0、不填补**。
-2. 按主键（默认整行）去掉完全重复，保留首条，计数写入 `cleaning_log`。
-3. 在每个组内用 1.5×IQR 标记异常。异常行**保留**在 `cleaned_table.csv`，`_outlier=true`。
-4. **主分析**（描述统计、检验、效应量、置信区间）排除已标记异常；**敏感性分析** `sensitivity_including_outliers` 包含它们。解释中写明排除了几条、哪几行、为什么。
-5. 两组：Shapiro 未拒绝正态用 Welch t，否则用 Mann–Whitney U。多组：ANOVA 或 Kruskal–Wallis 作为主结论；两两只报 Cohen's d，不把未校正的两两 p 值当结论。没有 scipy 时多组只给未校正的两两 Welch，并标明不是主结论。
-6. 效应量：两组 Cohen's d；ANOVA 用 η²；Kruskal 用 ε²。
-7. 置信区间：有 scipy 时用 t 临界值（均值 df=n−1，均值差用 Welch df）；没有 scipy 时退回正态近似，并在 `method` 里写明。
-8. 解释区分统计显著与实际意义；置信区间是均值的区间，不是个体取值范围。
-9. 写出 `methods.md`、`repro_manifest.json`（环境、规则、随机种子=无/确定性）和图表类型建议。
+1. 缺失、NA、ND、`-999`、低于检出限不进入均值，不改成 0，不填补。数字 0 仍是 0。
+2. 去掉首尾空白并忽略大小写后完全相同的重复行：后出现的行标记为 `_duplicate_extra=yes`，留在表里，但不进入统计。
+3. 每个数值列在组内（没有分组时在全体）用 1.5×IQR 标记异常。任务或 `outlier_policy=exclude` 写明剔除时，主分析排除这些点；否则主分析保留它们。另一套结果始终写在 sensitivity 字段里。
+4. 分组列来自 case、任务原文，或列名（如 Class、species）。全是数值、没有分组列时，不做 t 检验或方差分析，改为描述统计、Pearson/Spearman 和带截距的线性回归。
+5. 两组报告 Welch t 和 Mann–Whitney。超过两组报告单因素方差分析和 Kruskal–Wallis。主检验按样本量与 Shapiro（n≤200 才用来切换）选择，另一个检验也保留。两两 p 值在组数不超过 6 时做 Holm 校正，并且不是多组的主结论。
+6. 效应量：Cohen's d、Hedges' g、η²、ε²=H/(n−1)。均值置信区间用 t 临界值，并写明它不是个体取值范围。
+7. SQLite 会列出每张表的字段和声明类型，分析行数最多的非字典表，而不是按字母序的第一张表。
 
-## 输出（/app/output）
+## 输出文件（都在 /app/output）
 
-`result.json`、`cleaned_table.csv`、`descriptive_stats.json`、`inferential_stats.json`、`effect_sizes.json`、`sensitivity_including_outliers.json`、`cleaning_log.json`、`interpretation.md`、`methods.md`、`repro_manifest.json`、`chart_recommendation.json`。
+`result.json`、`cleaned_table.csv`、`raw_snapshot.csv`、`descriptive_stats.json`、`inferential_stats.json`、`effect_sizes.json`、`confidence_intervals.json`、`correlation.json`、`regression.json`、`paired_test.json`、`cleaning_log.json`、`database_fields.json`、`chart_recommendation.json`、`interpretation.md`、`methods.md`、`repro_manifest.json`、`analysis_code.py`、`environment.json`、`run_log.txt`。
+
+`result.json` 含 `case_id`、`status`、`sources`、`uncertainty`、`change_records` 和 case 的 `output_contract` 字段。解释里的数字必须来自这些文件。
+
+核对可以再运行：`cd /app/output && python analysis_code.py`。它从 `cleaned_table.csv` 重算均值，不内置正式答案。
 
 ## 依赖与边界
 
-标准库即可运行；有 scipy 时增加 Shapiro/Levene、Mann–Whitney、Kruskal 和 t 临界值。全程确定性，无随机步骤。
-不适用：实验设计、样本量估算、配对设计的专门检验（当前按独立组处理，遇到配对数据需人工确认）。
-`case.json` 的 `output_contract` 字段会原样保留；公开题面没有给出字段名，以运行时为准。
+标准库可以完成 t、F、卡方尾概率。安装了 SciPy 时，p 值与 SciPy 对照后采用 SciPy。无随机数，无 bootstrap。
 
-最小示例（示意，非正式案例）：带缺失、重复和一条异常的分组 CSV，按上面命令运行，得到主分析与敏感性两套结果。
+配对 t 只在任务写明配对且能对应两列时使用。不要把独立组检验说成配对。不做样本量估算，不写论文。
+
+## 最小示例（示意，不是正式案例）
+
+一张带 species、一个缺失值和一个很大异常值的小表。运行上面的命令后，主分析与 sensitivity 两套均值都在 `descriptive_stats.json`。不要把示意均值写进正式案例。
