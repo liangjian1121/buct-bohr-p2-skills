@@ -40,3 +40,9 @@ python "$SKILL_ROOT/scripts/pipeline.py" --input-dir /input --output-dir /app/ou
 公开案例字段以运行时 `case.json` 为准。
 
 最小示例（示意，非正式案例）：本地合成分组 CSV，按上面命令运行，五段 `ok=true` 且报告数字匹配。
+
+## ROUND3 补充（冲分功能）
+
+- import 阶段 SQLite 选表：跳过 dictionary/meta 表，取最大数据表（或 task/case 点名）。
+- 全链路不填补；主分析排除组内 1.5×IQR；报告数字从清洗表重算，与 stats 一致。
+- 每段写 `stage_*.json`；中途失败仍保留已完成段的产物与 result.json。

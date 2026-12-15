@@ -45,3 +45,9 @@ python "$SKILL_ROOT/scripts/plot.py" --input-dir /input --output-dir /app/output
 `output_contract` 字段以运行时 `case.json` 为准并原样保留键。
 
 最小示例（示意，非正式案例）：本地合成分组 CSV，按上面命令运行，得到 PNG/PDF + 图注。
+
+## ROUND3 补充（冲分功能）
+
+- SQLite / 多文件：与统计题相同的选表规则，避免读到 dictionary 表。
+- 主图均值/误差条基于排除组内 1.5×IQR 后的样本；图注写明误差条定义。
+- 必须真实出 PNG/PDF + plot_code + caption，不要只给绘图建议。

@@ -1,16 +1,32 @@
-# 示例说明（示意，非正式 Harbor 案例）
+# 示例说明
 
-本地自检目录：`local-fixtures/`（自建合成论文 + outline，**不是**官方 3 案例）。
-
-调用：
+这里只说明接口。没有附带论文，也没有附带 pptx。下面的字段是形状，不是某篇论文的答案。
 
 ```bash
 python submission/scripts/build_deck.py \
   --skill-root submission \
-  --input-dir ./local-fixtures \
-  --work-dir /tmp/work --output-dir /tmp/out
+  --input-dir /input \
+  --work-dir /tmp/work \
+  --output-dir /tmp/out
 ```
 
-无 outline 时只放 `paper.md` + `case.json`（不要 `outline_path`），脚本会从论文抽出短主张与要点，不整段粘贴、不贴 Markdown 表格。
+`/input` 里放 `case.json`（含 `case_id`，可选 `paper_path`、`max_slides`、`template_path`、`output_contract`）和论文文件。
 
-示意输出：`presentation.pptx`、`evidence_map.json`、`render_record.json`、`preview/*.pdf|png`、`result.json`。
+可选 `/app/work/outline.json`：
+
+```json
+{
+  "title": "<论文题目>",
+  "slides": [
+    {
+      "role": "result",
+      "claim": "<一句主张，数字与原文一致>",
+      "bullets": ["<短要点>"],
+      "evidence": [{"source": "<章节>", "locator": "<文件>#page:N", "quote": "<论文原句>"}],
+      "notes": "<不重复主张的讲解提示>"
+    }
+  ]
+}
+```
+
+示意输出文件：`presentation.pptx`、`evidence_map.json`、`render_record.json`、`preview/presentation.pdf`、`preview/slide-*.png`、`result.json`。这些是运行产物，不在提交包里。
